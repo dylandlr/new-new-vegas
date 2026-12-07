@@ -89,6 +89,9 @@ pub struct TriShape {
     refs: [u8; 12],
     /// Block bytes after the triangles (LOD sizes, segments), unchanged.
     tail: Vec<u8>,
+    /// Triangle and vertex counts of a shape that stores no vertex data
+    /// (data size 0), written back as they were.
+    empty_counts: Option<(u32, u16)>,
 }
 
 impl TriShape {
@@ -135,8 +138,13 @@ impl TriShape {
         w.bytes(&self.head);
         w.vec3(self.center).f32(self.radius);
         w.bytes(&self.refs);
+        let empty = self.vertices.is_empty() && self.triangles.is_empty();
+        let (n_tri, n_vert) = match self.empty_counts {
+            Some(c) if empty => c,
+            _ => (n_tri, n_vert),
+        };
         w.u64(self.desc).u32(n_tri).u16(n_vert);
-        let data_size = if self.vertices.is_empty() && self.triangles.is_empty() {
+        let data_size = if empty {
             0
         } else {
             stride * self.vertices.len() + 6 * self.triangles.len()
@@ -267,6 +275,7 @@ pub fn parse(nif: &Nif, block: usize) -> Result<TriShape> {
         head: b[..bound_at].to_vec(),
         refs,
         tail: r.rest().to_vec(),
+        empty_counts: (data_size == 0).then_some((n_tri as u32, n_vert as u16)),
     })
 }
 
@@ -511,6 +520,7 @@ mod tests {
             head: Vec::new(),
             refs: [0xFF; 12],
             tail: Vec::new(),
+            empty_counts: None,
         };
         let mut head = Writer::new();
         head.u32(1).u32(0).i32(-1); // name, extra data, controller
@@ -559,6 +569,16 @@ mod tests {
             assert_eq!(s.vertices[2].normal[2], 1.0);
             assert_eq!(s.to_block().unwrap(), nif.blocks[1], "attributes {a:#x}");
         }
+    }
+
+    #[test]
+    fn shapes_without_vertex_data_keep_their_counts() {
+        // The fixture's shape declares 12 triangles and 8 vertices but
+        // stores none (data size 0).
+        let nif = Nif::parse(&crate::fixtures::fo4_mesh()).unwrap();
+        let s = parse(&nif, 1).unwrap();
+        assert!(s.vertices.is_empty() && s.triangles.is_empty());
+        assert_eq!(s.to_block().unwrap(), nif.blocks[1]);
     }
 
     #[test]

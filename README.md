@@ -198,7 +198,12 @@ Precombined meshes: Fallout 4 draws objects that are part of a cell's
 [precombined meshes](https://falloutck.uesp.net/wiki/Precombined_References)
 from the files under `meshes\precombined\`, not from the object's own mesh,
 so a replaced or subdivided mesh does not show on those objects until the
-precombines are rebuilt. Not checked yet: whether Fallout 34 ships any.
+precombines are rebuilt. `nnv inventory` reads each cell's precombined
+reference list and marks meshes placed inside one as `precombined:<n>`
+(n placements), and `summary.md` counts the precombined files; `nnv
+selftest` reports the cells per plugin. Not checked yet: whether Fallout 34
+ships any. Only a cell and references in the same plugin are matched, so a
+later patch plugin that rebuilds a cell's precombines is not seen.
 
 `$work\mod` is the override mod. For testing, copy its folders into the
 Fallout 4 `Data` folder as loose files; Fallout 4 only lets loose files

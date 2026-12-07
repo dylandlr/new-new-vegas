@@ -342,6 +342,11 @@ pub fn run_one(label: &str, data: &Path, per_type: usize, plugins: &[&str], out:
                     .sum::<u32>();
                 c.note(format!("{} records with models", pl.objects.len()));
                 c.note(format!("{placed} placements counted"));
+                let combined: u64 = pl.precombined.values().map(|&v| v as u64).sum();
+                c.note(format!(
+                    "{} cells with precombined meshes holding {combined} placements",
+                    pl.combined_cells
+                ));
                 c.note(format!("{refs} REFR/ACHR/ACRE records"));
                 c.note(format!("{} static collections", pl.collections.len()));
                 c.note(format!("{} masters", pl.masters.len()));

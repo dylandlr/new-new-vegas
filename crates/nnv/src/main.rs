@@ -742,9 +742,10 @@ fn load_plugins(list: &[PathBuf]) -> Result<Vec<esp::Plugin>> {
         let plugin = esp::Plugin::parse(&name, &bytes)
             .with_context(|| format!("parsing {}", p.display()))?;
         eprintln!(
-            "{name}: {} models, {} placed objects",
+            "{name}: {} models, {} placed objects, {} cells with precombined meshes",
             plugin.objects.len(),
-            plugin.placements.len()
+            plugin.placements.len(),
+            plugin.combined_cells
         );
         out.push(plugin);
     }
@@ -819,9 +820,21 @@ fn inventory_cmd(a: InventoryArgs) -> Result<()> {
     w.flush()?;
     std::fs::write(
         a.out.join("summary.md"),
-        inventory::report_markdown(&src.label, &assets, a.top),
+        inventory::report_markdown(
+            &src.label,
+            &assets,
+            a.top,
+            inventory::precombined_files(&src),
+        ),
     )?;
     eprintln!("{} assets written to {}", assets.len(), a.out.display());
+    let hidden = assets
+        .iter()
+        .filter(|x| x.issues.iter().any(|i| i.starts_with("precombined:")))
+        .count();
+    if hidden > 0 {
+        eprintln!("warning: {hidden} meshes are placed inside precombined meshes; see summary.md");
+    }
     Ok(())
 }
 

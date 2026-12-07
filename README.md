@@ -24,7 +24,7 @@ This repository contains code only, never game files.
 | `nnv match` | Proposes a FO4, FO76 or fan-made replacement for every mesh, in the order above, and flags NCR, Legion, Strip and securitron assets with the fan-made mods to check. Writes a review table. |
 | `nnv review` | Merges a language model's answers to the review questions into the review table, refusing any answer that is not one of the asset's candidates. |
 | `nnv convert76` | Converts Fallout 76 materials and textures to Fallout 4 (BGSM v20-22 to v2; `_l` + `_r` to `_s`; metal diffuse darkened) and corrects their lighting against the profile. |
-| `nnv lightfix` | Checks FO4-format materials (Fallout 34 output, ported assets) against the profile and writes fixed copies. With `--meshes`, does the same for meshes whose shaders carry their own lighting values instead of a `.bgsm`, and patches those values in the mesh. Turns shadow receiving back on where most FO4 materials of the same kind have it (every Fallout 34 material has it off); re-run `nnv profile` first, since older profiles lack that number. |
+| `nnv lightfix` | Checks FO4-format materials (Fallout 34 output, ported assets) against the profile and writes fixed copies. With `--meshes`, does the same for meshes whose shaders carry their own lighting values instead of a `.bgsm`, and patches those values in the mesh. Turns the material's receive-shadows flag on where most FO4 materials of the same kind have it on. On your PC no sampled FO4, FO76 or Fallout 34 `.bgsm` has it on, so in practice this changes nothing. |
 | `nnv nif retarget` | Points converted meshes at the converted materials and textures. |
 | `nnv upscale` | Enlarges low-resolution textures: an AI upscaler you supply (such as Real-ESRGAN) for colour maps, bicubic plus renormalizing for normal maps, bicubic for other data maps. |
 | `nnv subdivide` | Adds polygons to meshes that got no replacement: rounds curved surfaces and rims, leaves flat faces and boxy shapes alone. |
@@ -90,8 +90,12 @@ Not verified yet (needs your game files; `nnv selftest` checks most of it):
   their tangents are right, but the bitangent is typically 45 to 55
   degrees off (the median per shape is 55), so `nnv tangents` rebuilds
   1,201 of their 1,302 shapes. On 233 of Bethesda's own FO4 meshes it
-  rebuilds 42 of 768 with the earlier rule; the rule below was loosened
-  for what those showed, and the new count is not measured yet.
+  rebuilds 1 shape of 768 (a machine gun receiver whose frames really are
+  off by about 50 degrees).
+- Fallout 4's own assets are all in its archives, and mod managers deploy
+  mods (Fallout 34 included) into its Data folder as loose files. So
+  everything that uses Fallout 4 as the reference (`profile`, `match`,
+  `selftest`) reads only its archives and plugins.
 - Fallout 34 saves 47,516 of its 47,553 materials as JSON text. nnv reads
   them (the 8 real ones tried all parse) and keeps them JSON when it
   rewrites one. Fallout 4's executable holds the same key names, so the

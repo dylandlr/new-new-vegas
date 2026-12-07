@@ -348,7 +348,8 @@ fn section(out: &mut String, title: &str, c: &Check) {
 pub fn run_one(label: &str, data: &Path, per_type: usize, plugins: &[&str], out: &mut String) {
     let _ = writeln!(out, "\n## {label}: `{}`\n", data.display());
     let t = Instant::now();
-    let src = match DataSource::open(label, data, false) {
+    // Fallout 4's loose files are mods (see `DataSource::open_with`).
+    let src = match DataSource::open_with(label, data, false, label == "fo4") {
         Ok(s) => s,
         Err(e) => {
             let _ = writeln!(out, "- **open**: FAIL `{e:#}`");
@@ -369,9 +370,14 @@ pub fn run_one(label: &str, data: &Path, per_type: usize, plugins: &[&str], out:
     }
     let _ = writeln!(
         out,
-        "{} files indexed from {} archives plus loose files in {:.1}s.\n",
+        "{} files indexed from {} archives {} in {:.1}s.\n",
         src.files.len(),
         src.archives.len(),
+        if label == "fo4" {
+            "and plugins (loose files are mods, so ignored)"
+        } else {
+            "plus loose files"
+        },
         t.elapsed().as_secs_f32()
     );
     section(out, "archives open", &archives);

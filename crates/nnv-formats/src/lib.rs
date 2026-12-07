@@ -10,6 +10,7 @@
 #![warn(missing_docs)]
 
 pub mod ba2;
+pub mod bgsm;
 pub mod bsa;
 pub mod dds;
 pub mod error;

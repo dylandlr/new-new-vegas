@@ -20,7 +20,9 @@ pub trait ReadAt: Send + Sync {
         if offset.checked_add(len as u64).is_none_or(|end| end > size) {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                format!("read of {len} bytes at {offset:#x} runs past end of source ({size} bytes)"),
+                format!(
+                    "read of {len} bytes at {offset:#x} runs past end of source ({size} bytes)"
+                ),
             ));
         }
         let mut v = vec![0u8; len];
@@ -60,9 +62,12 @@ impl ReadAt for File {
 impl ReadAt for Vec<u8> {
     fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
         let start = usize::try_from(offset).map_err(|_| io::Error::other("offset overflow"))?;
-        let end = start.checked_add(buf.len()).filter(|&e| e <= self.len()).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::UnexpectedEof, "read past end of buffer")
-        })?;
+        let end = start
+            .checked_add(buf.len())
+            .filter(|&e| e <= self.len())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "read past end of buffer")
+            })?;
         buf.copy_from_slice(&self[start..end]);
         Ok(())
     }

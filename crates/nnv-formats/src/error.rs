@@ -13,7 +13,9 @@ pub enum Error {
     Io(#[from] io::Error),
 
     /// The buffer ended before a field could be read.
-    #[error("unexpected end of data at offset {at:#x}: wanted {wanted} more byte(s), {available} available")]
+    #[error(
+        "unexpected end of data at offset {at:#x}: wanted {wanted} more byte(s), {available} available"
+    )]
     UnexpectedEof {
         /// Offset at which the read was attempted.
         at: usize,

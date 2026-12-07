@@ -122,7 +122,11 @@ impl Entry {
     pub fn unpacked_size(&self) -> u64 {
         let body: u64 = self.chunks.iter().map(|c| c.unpacked_size as u64).sum();
         match &self.texture {
-            Some(t) => body + dds::build_header(&t.dds_info()).map(|h| h.len() as u64).unwrap_or(148),
+            Some(t) => {
+                body + dds::build_header(&t.dds_info())
+                    .map(|h| h.len() as u64)
+                    .unwrap_or(148)
+            }
             None => body,
         }
     }
@@ -131,7 +135,13 @@ impl Entry {
     pub fn stored_size(&self) -> u64 {
         self.chunks
             .iter()
-            .map(|c| if c.packed_size != 0 { c.packed_size as u64 } else { c.unpacked_size as u64 })
+            .map(|c| {
+                if c.packed_size != 0 {
+                    c.packed_size as u64
+                } else {
+                    c.unpacked_size as u64
+                }
+            })
             .sum()
     }
 }
@@ -173,7 +183,10 @@ impl Ba2 {
         let mut r = Reader::new(&head);
         let magic = r.u32()?;
         if magic != MAGIC {
-            return Err(Error::BadMagic { expected: "BTDX", found: format!("{magic:#010x}") });
+            return Err(Error::BadMagic {
+                expected: "BTDX",
+                found: format!("{magic:#010x}"),
+            });
         }
         let version = r.u32()?;
         let kind = match r.u32()? {
@@ -207,7 +220,9 @@ impl Ba2 {
 
         // Each record is at least 36 bytes; reject counts the file cannot hold.
         if count.saturating_mul(24) > size {
-            return Err(Error::invalid(format!("file count {count} does not fit in {size} bytes")));
+            return Err(Error::invalid(format!(
+                "file count {count} does not fit in {size} bytes"
+            )));
         }
         // Read the record table in one go. GNRL records are fixed at 36 bytes;
         // DX10 records vary with chunk count, so read generously and grow if needed.
@@ -225,7 +240,9 @@ impl Ba2 {
                     entries = e;
                     break;
                 }
-                Err(Error::UnexpectedEof { .. }) if want < avail => table_len = (table_len * 2).min(avail),
+                Err(Error::UnexpectedEof { .. }) if want < avail => {
+                    table_len = (table_len * 2).min(avail)
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -246,8 +263,19 @@ impl Ba2 {
                 e.name = format!("{:08x}\\{:08x}.{ext}", e.dir_hash, e.name_hash);
             }
         }
-        let index = entries.iter().enumerate().map(|(i, e)| (paths::normalize(&e.name), i)).collect();
-        Ok(Ba2 { version, kind, codec, entries, index, src })
+        let index = entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (paths::normalize(&e.name), i))
+            .collect();
+        Ok(Ba2 {
+            version,
+            kind,
+            codec,
+            entries,
+            index,
+            src,
+        })
     }
 
     /// All entries in archive order.
@@ -267,7 +295,9 @@ impl Ba2 {
         if let Some(t) = &e.texture {
             return dds::build_header(&t.dds_info());
         }
-        let Some(c) = e.chunks.first() else { return Ok(Vec::new()) };
+        let Some(c) = e.chunks.first() else {
+            return Ok(Vec::new());
+        };
         if c.packed_size == 0 {
             let n = (c.unpacked_size as usize).min(max);
             return Ok(self.src.read_vec(c.offset, n)?);
@@ -302,7 +332,12 @@ impl Ba2 {
                 out.extend_from_slice(&self.src.read_vec(c.offset, c.unpacked_size as usize)?);
             } else {
                 let raw = self.src.read_vec(c.offset, c.packed_size as usize)?;
-                out.extend_from_slice(&decompress(self.codec, &raw, c.unpacked_size as usize, &e.name)?);
+                out.extend_from_slice(&decompress(
+                    self.codec,
+                    &raw,
+                    c.unpacked_size as usize,
+                    &e.name,
+                )?);
             }
         }
         Ok(out)
@@ -310,12 +345,16 @@ impl Ba2 {
 
     /// Extract by path.
     pub fn extract_path(&self, path: &str) -> Result<Vec<u8>> {
-        let idx = self.find(path).ok_or_else(|| Error::NotFound(path.to_string()))?;
+        let idx = self
+            .find(path)
+            .ok_or_else(|| Error::NotFound(path.to_string()))?;
         self.extract(idx)
     }
 
     fn entry(&self, idx: usize) -> Result<&Entry> {
-        self.entries.get(idx).ok_or_else(|| Error::NotFound(format!("entry #{idx}")))
+        self.entries
+            .get(idx)
+            .ok_or_else(|| Error::NotFound(format!("entry #{idx}")))
     }
 }
 
@@ -332,7 +371,9 @@ fn parse_records(table: &[u8], count: usize, kind: Kind) -> Result<Vec<Entry>> {
         let texture = match kind {
             Kind::General => {
                 if chunk_count != 1 {
-                    return Err(Error::invalid(format!("general record #{i} has {chunk_count} chunks, expected 1")));
+                    return Err(Error::invalid(format!(
+                        "general record #{i} has {chunk_count} chunks, expected 1"
+                    )));
                 }
                 None
             }
@@ -356,13 +397,28 @@ fn parse_records(table: &[u8], count: usize, kind: Kind) -> Result<Vec<Entry>> {
             };
             let s = r.u32()?;
             if s != SENTINEL {
-                return Err(Error::invalid(format!("record #{i}: chunk sentinel {s:#x}, expected 0xBAADF00D")));
+                return Err(Error::invalid(format!(
+                    "record #{i}: chunk sentinel {s:#x}, expected 0xBAADF00D"
+                )));
             }
-            chunks.push(Chunk { offset, packed_size, unpacked_size, mip_first, mip_last });
+            chunks.push(Chunk {
+                offset,
+                packed_size,
+                unpacked_size,
+                mip_first,
+                mip_last,
+            });
         }
         let mut extension = [0u8; 4];
         extension.copy_from_slice(ext);
-        entries.push(Entry { name: String::new(), name_hash, extension, dir_hash, chunks, texture });
+        entries.push(Entry {
+            name: String::new(),
+            name_hash,
+            extension,
+            dir_hash,
+            chunks,
+            texture,
+        });
     }
     Ok(entries)
 }
@@ -376,10 +432,14 @@ fn decompress(codec: Codec, raw: &[u8], size: usize, name: &str) -> Result<Vec<u
                 .map_err(|e| Error::Decompress(format!("{name}: {e}")))?;
             out
         }
-        Codec::Lz4 => lz4_flex::block::decompress(raw, size).map_err(|e| Error::Decompress(format!("{name}: {e}")))?,
+        Codec::Lz4 => lz4_flex::block::decompress(raw, size)
+            .map_err(|e| Error::Decompress(format!("{name}: {e}")))?,
     };
     if out.len() != size {
-        return Err(Error::Decompress(format!("{name}: got {} bytes, record says {size}", out.len())));
+        return Err(Error::Decompress(format!(
+            "{name}: got {} bytes, record says {size}",
+            out.len()
+        )));
     }
     Ok(out)
 }
@@ -394,7 +454,11 @@ pub fn hash_string(s: &str) -> u32 {
         for (i, slot) in t.iter_mut().enumerate() {
             let mut c = i as u32;
             for _ in 0..8 {
-                c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+                c = if c & 1 != 0 {
+                    0xEDB8_8320 ^ (c >> 1)
+                } else {
+                    c >> 1
+                };
             }
             *slot = c;
         }
@@ -438,7 +502,10 @@ pub struct WriteOptions {
 
 impl Default for WriteOptions {
     fn default() -> Self {
-        WriteOptions { compress: true, level: 6 }
+        WriteOptions {
+            compress: true,
+            level: 6,
+        }
     }
 }
 
@@ -458,9 +525,15 @@ pub fn write_general(files: &[(String, Vec<u8>)], opts: WriteOptions) -> Result<
     let mut payloads = Vec::with_capacity(files.len());
     for (path, data) in files {
         if !paths::to_game(path).contains('\\') {
-            return Err(Error::invalid(format!("{path}: archive paths need a folder")));
+            return Err(Error::invalid(format!(
+                "{path}: archive paths need a folder"
+            )));
         }
-        let packed = if opts.compress { Some(zlib(data, opts.level)) } else { None };
+        let packed = if opts.compress {
+            Some(zlib(data, opts.level))
+        } else {
+            None
+        };
         // Keep the raw bytes when compression does not help, as Archive2 does.
         let packed = packed.filter(|p| p.len() < data.len());
         payloads.push(packed);
@@ -473,7 +546,10 @@ pub fn write_general(files: &[(String, Vec<u8>)], opts: WriteOptions) -> Result<
         w.u32(stem).bytes(&ext).u32(dir);
         w.u8(0).u8(1).u16(0x10);
         let stored = packed.as_ref().map_or(data.len(), |p| p.len()) as u64;
-        w.u64(data_at).u32(packed.as_ref().map_or(0, |p| p.len() as u32)).u32(data.len() as u32).u32(SENTINEL);
+        w.u64(data_at)
+            .u32(packed.as_ref().map_or(0, |p| p.len() as u32))
+            .u32(data.len() as u32)
+            .u32(SENTINEL);
         data_at += stored;
     }
     for ((_, data), packed) in files.iter().zip(&payloads) {
@@ -498,16 +574,29 @@ pub fn write_textures(files: &[(String, Vec<u8>)], opts: WriteOptions) -> Result
     let mut prepared = Vec::with_capacity(files.len());
     for (path, bytes) in files {
         if !paths::to_game(path).contains('\\') {
-            return Err(Error::invalid(format!("{path}: archive paths need a folder")));
+            return Err(Error::invalid(format!(
+                "{path}: archive paths need a folder"
+            )));
         }
         let dds = dds::Dds::parse(bytes).map_err(|e| Error::invalid(format!("{path}: {e}")))?;
         let info = &dds.info;
-        let dxgi = info.format.dxgi().ok_or_else(|| Error::unsupported(format!("{path}: no DXGI format")))?;
-        if info.width > u16::MAX as u32 || info.height > u16::MAX as u32 || dxgi > 255 || info.mip_count > 255 {
-            return Err(Error::unsupported(format!("{path}: dimensions or format do not fit a DX10 record")));
+        let dxgi = info
+            .format
+            .dxgi()
+            .ok_or_else(|| Error::unsupported(format!("{path}: no DXGI format")))?;
+        if info.width > u16::MAX as u32
+            || info.height > u16::MAX as u32
+            || dxgi > 255
+            || info.mip_count > 255
+        {
+            return Err(Error::unsupported(format!(
+                "{path}: dimensions or format do not fit a DX10 record"
+            )));
         }
         if info.array_size > 1 || info.depth > 1 {
-            return Err(Error::unsupported(format!("{path}: texture arrays and volumes")));
+            return Err(Error::unsupported(format!(
+                "{path}: texture arrays and volumes"
+            )));
         }
         let hdr = TextureHeader {
             height: info.height as u16,
@@ -517,7 +606,10 @@ pub fn write_textures(files: &[(String, Vec<u8>)], opts: WriteOptions) -> Result
             flags: info.cubemap as u8,
             tile_mode: 8,
         };
-        let payload = &dds.data[..info.payload_size().unwrap_or(dds.data.len()).min(dds.data.len())];
+        let payload = &dds.data[..info
+            .payload_size()
+            .unwrap_or(dds.data.len())
+            .min(dds.data.len())];
         let mut groups: Vec<(u16, u16, Vec<u8>)> = Vec::new();
         if info.cubemap {
             groups.push((0, info.mip_count.saturating_sub(1) as u16, payload.to_vec()));
@@ -525,7 +617,9 @@ pub fn write_textures(files: &[(String, Vec<u8>)], opts: WriteOptions) -> Result
             let limit = info.format.level_size(512, 512).unwrap_or(usize::MAX);
             let mut cur: Option<(u16, u16, Vec<u8>)> = None;
             for level in 0..info.mip_count {
-                let Some((off, len)) = info.level_range(0, level) else { break };
+                let Some((off, len)) = info.level_range(0, level) else {
+                    break;
+                };
                 if off + len > payload.len() {
                     break;
                 }
@@ -557,14 +651,21 @@ pub fn write_textures(files: &[(String, Vec<u8>)], opts: WriteOptions) -> Result
         let chunks = groups
             .into_iter()
             .map(|(a, b, raw)| {
-                let packed = if opts.compress { Some(zlib(&raw, opts.level)).filter(|p| p.len() < raw.len()) } else { None };
+                let packed = if opts.compress {
+                    Some(zlib(&raw, opts.level)).filter(|p| p.len() < raw.len())
+                } else {
+                    None
+                };
                 (a, b, raw, packed)
             })
             .collect();
         prepared.push(Prepared { hdr, chunks });
     }
 
-    let records_len: u64 = prepared.iter().map(|p| 24 + 24 * p.chunks.len() as u64).sum();
+    let records_len: u64 = prepared
+        .iter()
+        .map(|p| 24 + 24 * p.chunks.len() as u64)
+        .sum();
     let mut data_at = 24 + records_len;
     let mut w = Writer::new();
     w.u32(MAGIC).u32(1).u32(DX10).u32(files.len() as u32).u64(0);
@@ -573,10 +674,17 @@ pub fn write_textures(files: &[(String, Vec<u8>)], opts: WriteOptions) -> Result
         w.u32(stem).bytes(&ext).u32(dir);
         w.u8(0).u8(p.chunks.len() as u8).u16(0x18);
         let h = &p.hdr;
-        w.u16(h.height).u16(h.width).u8(h.mip_count).u8(h.dxgi_format).u8(h.flags).u8(h.tile_mode);
+        w.u16(h.height)
+            .u16(h.width)
+            .u8(h.mip_count)
+            .u8(h.dxgi_format)
+            .u8(h.flags)
+            .u8(h.tile_mode);
         for (a, b, raw, packed) in &p.chunks {
             let stored = packed.as_ref().map_or(raw.len(), |x| x.len()) as u64;
-            w.u64(data_at).u32(packed.as_ref().map_or(0, |x| x.len() as u32)).u32(raw.len() as u32);
+            w.u64(data_at)
+                .u32(packed.as_ref().map_or(0, |x| x.len() as u32))
+                .u32(raw.len() as u32);
             w.u16(*a).u16(*b).u32(SENTINEL);
             data_at += stored;
         }
@@ -633,10 +741,16 @@ mod tests {
         let data_at = 24 + 36 * 2;
         // a: stored
         w.u32(1).bytes(b"txt\0").u32(2).u8(0).u8(1).u16(0x10);
-        w.u64(data_at as u64).u32(0).u32(raw_a.len() as u32).u32(SENTINEL);
+        w.u64(data_at as u64)
+            .u32(0)
+            .u32(raw_a.len() as u32)
+            .u32(SENTINEL);
         // b: zlib
         w.u32(3).bytes(b"bin\0").u32(4).u8(0).u8(1).u16(0x10);
-        w.u64((data_at + raw_a.len()) as u64).u32(packed_b.len() as u32).u32(raw_b.len() as u32).u32(SENTINEL);
+        w.u64((data_at + raw_a.len()) as u64)
+            .u32(packed_b.len() as u32)
+            .u32(raw_b.len() as u32)
+            .u32(SENTINEL);
         w.bytes(&raw_a).bytes(&packed_b);
         let names = w.len() as u64;
         w.u16(10).bytes(b"misc\\a.txt").u16(10).bytes(b"misc/b.bin");
@@ -646,7 +760,11 @@ mod tests {
         let ba2 = open_bytes(bytes);
         assert_eq!(ba2.kind, Kind::General);
         assert_eq!(ba2.entries().len(), 2);
-        assert_eq!(ba2.entries()[1].name, "misc\\b.bin", "forward slashes are normalized");
+        assert_eq!(
+            ba2.entries()[1].name,
+            "misc\\b.bin",
+            "forward slashes are normalized"
+        );
         assert_eq!(ba2.extract_path("MISC/A.TXT").unwrap(), raw_a);
         assert_eq!(ba2.extract_path("misc\\b.bin").unwrap(), raw_b);
         assert_eq!(ba2.read_prefix(1, 5).unwrap(), vec![7u8; 5]);
@@ -655,8 +773,14 @@ mod tests {
     #[test]
     fn general_round_trip_through_writer() {
         let files = vec![
-            ("meshes\\clutter\\can01.nif".to_string(), b"not really a nif".repeat(20)),
-            ("materials\\clutter\\can01.bgsm".to_string(), b"BGSM".to_vec()),
+            (
+                "meshes\\clutter\\can01.nif".to_string(),
+                b"not really a nif".repeat(20),
+            ),
+            (
+                "materials\\clutter\\can01.bgsm".to_string(),
+                b"BGSM".to_vec(),
+            ),
         ];
         for compress in [true, false] {
             let bytes = write_general(&files, WriteOptions { compress, level: 6 }).unwrap();
@@ -666,7 +790,10 @@ mod tests {
                 assert_eq!(&ba2.extract_path(p).unwrap(), d);
             }
             let e = &ba2.entries()[0];
-            assert_eq!((e.dir_hash, e.name_hash), (hash_string("meshes\\clutter"), hash_string("can01")));
+            assert_eq!(
+                (e.dir_hash, e.name_hash),
+                (hash_string("meshes\\clutter"), hash_string("can01"))
+            );
         }
     }
 
@@ -679,9 +806,15 @@ mod tests {
         assert_eq!(ba2.kind, Kind::Textures);
         let e = &ba2.entries()[0];
         let t = e.texture.unwrap();
-        assert_eq!((t.width, t.height, t.mip_count, t.dxgi_format), (64, 32, 7, 71));
+        assert_eq!(
+            (t.width, t.height, t.mip_count, t.dxgi_format),
+            (64, 32, 7, 71)
+        );
         let out = ba2.extract(0).unwrap();
-        assert_eq!(out, dds_bytes, "legacy DXT1 header and payload must match byte for byte");
+        assert_eq!(
+            out, dds_bytes,
+            "legacy DXT1 header and payload must match byte for byte"
+        );
         // Chunks cover every mip exactly once, in order.
         let mut next = 0u16;
         for c in &e.chunks {
@@ -693,24 +826,45 @@ mod tests {
 
     #[test]
     fn large_texture_is_split_into_at_most_four_chunks() {
-        let img = Image::from_fn(1024, 1024, |x, y| [(x % 256) as u8, (y % 256) as u8, 0, 255]);
+        let img = Image::from_fn(1024, 1024, |x, y| {
+            [(x % 256) as u8, (y % 256) as u8, 0, 255]
+        });
         let dds_bytes = Dds::encode(&img, Format::Bc1, MipFilter::Linear, true).unwrap();
-        let ba2 = open_bytes(write_textures(&[("textures\\a\\big_d.dds".into(), dds_bytes.clone())], WriteOptions::default()).unwrap());
+        let ba2 = open_bytes(
+            write_textures(
+                &[("textures\\a\\big_d.dds".into(), dds_bytes.clone())],
+                WriteOptions::default(),
+            )
+            .unwrap(),
+        );
         let e = &ba2.entries()[0];
-        assert!(e.chunks.len() >= 2 && e.chunks.len() <= 4, "{} chunks", e.chunks.len());
+        assert!(
+            e.chunks.len() >= 2 && e.chunks.len() <= 4,
+            "{} chunks",
+            e.chunks.len()
+        );
         assert_eq!(e.chunks[0].mip_first, 0);
-        assert_eq!(e.chunks[0].mip_last, 0, "1024^2 BC1 level exceeds the 512^2 chunk limit on its own");
+        assert_eq!(
+            e.chunks[0].mip_last, 0,
+            "1024^2 BC1 level exceeds the 512^2 chunk limit on its own"
+        );
         assert_eq!(ba2.extract(0).unwrap(), dds_bytes);
     }
 
     #[test]
     fn rejects_garbage_and_bad_sentinel() {
-        assert!(matches!(Ba2::from_source(Box::new(b"BSA\0xxxxxxxxxxxxxxxxxxxxxxxx".to_vec())), Err(Error::BadMagic { .. })));
+        assert!(matches!(
+            Ba2::from_source(Box::new(b"BSA\0xxxxxxxxxxxxxxxxxxxxxxxx".to_vec())),
+            Err(Error::BadMagic { .. })
+        ));
         let files = vec![("a\\b.txt".to_string(), b"x".to_vec())];
         let mut bytes = write_general(&files, WriteOptions::default()).unwrap();
         // Sentinel of record 0 sits at 24 + 32.
         bytes[56] ^= 0xFF;
-        assert!(matches!(Ba2::from_source(Box::new(bytes)), Err(Error::Invalid(_))));
+        assert!(matches!(
+            Ba2::from_source(Box::new(bytes)),
+            Err(Error::Invalid(_))
+        ));
     }
 
     #[test]
@@ -719,6 +873,9 @@ mod tests {
         let mut bytes = write_general(&files, WriteOptions::default()).unwrap();
         bytes[16..24].copy_from_slice(&0u64.to_le_bytes());
         let ba2 = open_bytes(bytes);
-        assert_eq!(ba2.entries()[0].name, format!("{:08x}\\{:08x}.txt", hash_string("a"), hash_string("b")));
+        assert_eq!(
+            ba2.entries()[0].name,
+            format!("{:08x}\\{:08x}.txt", hash_string("a"), hash_string("b"))
+        );
     }
 }

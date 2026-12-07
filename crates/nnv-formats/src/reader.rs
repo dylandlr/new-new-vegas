@@ -54,7 +54,11 @@ impl<'a> Reader<'a> {
     /// Move the cursor to an absolute offset (may equal the length, not exceed it).
     pub fn seek(&mut self, pos: usize) -> Result<()> {
         if pos > self.buf.len() {
-            return Err(Error::UnexpectedEof { at: pos, wanted: 0, available: 0 });
+            return Err(Error::UnexpectedEof {
+                at: pos,
+                wanted: 0,
+                available: 0,
+            });
         }
         self.pos = pos;
         Ok(())
@@ -69,7 +73,11 @@ impl<'a> Reader<'a> {
     pub fn bytes(&mut self, n: usize) -> Result<&'a [u8]> {
         let available = self.remaining();
         if n > available {
-            return Err(Error::UnexpectedEof { at: self.pos, wanted: n, available });
+            return Err(Error::UnexpectedEof {
+                at: self.pos,
+                wanted: n,
+                available,
+            });
         }
         let s = &self.buf[self.pos..self.pos + n];
         self.pos += n;
@@ -134,7 +142,11 @@ impl<'a> Reader<'a> {
                 self.pos += n + 1;
                 Ok(s)
             }
-            None => Err(Error::UnexpectedEof { at: self.pos, wanted: rest.len() + 1, available: rest.len() }),
+            None => Err(Error::UnexpectedEof {
+                at: self.pos,
+                wanted: rest.len() + 1,
+                available: rest.len(),
+            }),
         }
     }
 }
@@ -154,7 +166,15 @@ pub fn lossy_trim(bytes: &[u8]) -> String {
 /// Encode text back to single bytes, the inverse of [`lossy`]. Code points above
 /// 0xFF become `?`.
 pub fn to_bytes(s: &str) -> Vec<u8> {
-    s.chars().map(|c| if (c as u32) <= 0xFF { c as u32 as u8 } else { b'?' }).collect()
+    s.chars()
+        .map(|c| {
+            if (c as u32) <= 0xFF {
+                c as u32 as u8
+            } else {
+                b'?'
+            }
+        })
+        .collect()
 }
 
 /// Growable little-endian writer.
@@ -251,7 +271,11 @@ mod tests {
         assert_eq!(r.u16().unwrap(), 0x1234);
         assert_eq!(r.remaining(), 1);
         match r.u32() {
-            Err(Error::UnexpectedEof { at, wanted, available }) => {
+            Err(Error::UnexpectedEof {
+                at,
+                wanted,
+                available,
+            }) => {
                 assert_eq!((at, wanted, available), (6, 4, 1));
             }
             other => panic!("expected eof, got {other:?}"),

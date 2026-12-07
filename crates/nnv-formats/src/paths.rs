@@ -6,11 +6,24 @@
 
 /// Canonical form of a data path, e.g. `Textures\Foo\Bar_D.DDS` -> `textures/foo/bar_d.dds`.
 pub fn normalize(path: &str) -> String {
-    let mut s: String = path.trim().chars().map(|c| if c == '\\' { '/' } else { c.to_ascii_lowercase() }).collect();
+    let mut s: String = path
+        .trim()
+        .chars()
+        .map(|c| {
+            if c == '\\' {
+                '/'
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect();
     while s.contains("//") {
         s = s.replace("//", "/");
     }
-    let mut t = s.trim_start_matches("./").trim_start_matches('/').to_string();
+    let mut t = s
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .to_string();
     if let Some(rest) = t.strip_prefix("data/") {
         t = rest.to_string();
     }
@@ -26,7 +39,11 @@ pub fn under_root(path: &str, root: &str) -> String {
         return n;
     }
     let root = root.trim_end_matches('/');
-    if n.starts_with(&format!("{root}/")) { n } else { format!("{root}/{n}") }
+    if n.starts_with(&format!("{root}/")) {
+        n
+    } else {
+        format!("{root}/{n}")
+    }
 }
 
 /// The extension of a path, lowercase, without the dot.
@@ -58,15 +75,24 @@ mod tests {
 
     #[test]
     fn normalizes_case_slashes_and_data_prefix() {
-        assert_eq!(normalize("Data\\Textures\\Foo\\Bar_D.DDS"), "textures/foo/bar_d.dds");
+        assert_eq!(
+            normalize("Data\\Textures\\Foo\\Bar_D.DDS"),
+            "textures/foo/bar_d.dds"
+        );
         assert_eq!(normalize("/meshes//a.nif"), "meshes/a.nif");
         assert_eq!(normalize("  Materials\\X.BGSM "), "materials/x.bgsm");
     }
 
     #[test]
     fn roots_relative_references() {
-        assert_eq!(under_root("Architecture\\Foo.nif", "meshes"), "meshes/architecture/foo.nif");
-        assert_eq!(under_root("Meshes\\Architecture\\Foo.nif", "meshes"), "meshes/architecture/foo.nif");
+        assert_eq!(
+            under_root("Architecture\\Foo.nif", "meshes"),
+            "meshes/architecture/foo.nif"
+        );
+        assert_eq!(
+            under_root("Meshes\\Architecture\\Foo.nif", "meshes"),
+            "meshes/architecture/foo.nif"
+        );
         assert_eq!(under_root("", "meshes"), "");
     }
 

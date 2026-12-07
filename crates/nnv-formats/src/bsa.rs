@@ -92,7 +92,10 @@ impl Bsa {
         let mut r = Reader::new(&head);
         let magic = r.u32()?;
         if magic != MAGIC {
-            return Err(Error::BadMagic { expected: "BSA\\0", found: format!("{magic:#010x}") });
+            return Err(Error::BadMagic {
+                expected: "BSA\\0",
+                found: format!("{magic:#010x}"),
+            });
         }
         let version = r.u32()?;
         if !matches!(version, 103..=105) {
@@ -105,14 +108,18 @@ impl Bsa {
         let _folder_names_len = r.u32()?;
         let file_names_len = r.u32()? as u64;
         if folders_at != 36 {
-            return Err(Error::invalid(format!("folder records at {folders_at}, expected 36")));
+            return Err(Error::invalid(format!(
+                "folder records at {folders_at}, expected 36"
+            )));
         }
         if archive_flags & flags::XBOX != 0 {
             return Err(Error::unsupported("Xbox BSA (big-endian hashes)"));
         }
         let folder_rec = if version == 105 { 24 } else { 16 };
         if folder_count * folder_rec + file_count * 16 > size {
-            return Err(Error::invalid("folder or file count larger than the archive"));
+            return Err(Error::invalid(
+                "folder or file count larger than the archive",
+            ));
         }
 
         // Everything up to the end of the file-name block lives in one region;
@@ -173,10 +180,25 @@ impl Bsa {
                 (false, true) => format!("{folder}\\#{i}"),
                 (true, true) => format!("#{i}"),
             };
-            entries.push(Entry { name, size: size_field & SIZE_MASK, offset, compressed });
+            entries.push(Entry {
+                name,
+                size: size_field & SIZE_MASK,
+                offset,
+                compressed,
+            });
         }
-        let index = entries.iter().enumerate().map(|(i, e)| (paths::normalize(&e.name), i)).collect();
-        Ok(Bsa { version, archive_flags, entries, index, src })
+        let index = entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (paths::normalize(&e.name), i))
+            .collect();
+        Ok(Bsa {
+            version,
+            archive_flags,
+            entries,
+            index,
+            src,
+        })
     }
 
     /// All entries.
@@ -191,7 +213,10 @@ impl Bsa {
 
     /// Extract an entry's file contents.
     pub fn extract(&self, idx: usize) -> Result<Vec<u8>> {
-        let e = self.entries.get(idx).ok_or_else(|| Error::NotFound(format!("entry #{idx}")))?;
+        let e = self
+            .entries
+            .get(idx)
+            .ok_or_else(|| Error::NotFound(format!("entry #{idx}")))?;
         let stored = self.src.read_vec(e.offset as u64, e.size as usize)?;
         let mut r = Reader::new(&stored);
         if self.version > 103 && self.archive_flags & flags::EMBEDDED_NAMES != 0 {
@@ -214,14 +239,20 @@ impl Bsa {
                 .map_err(|err| Error::Decompress(format!("{}: {err}", e.name)))?;
         }
         if out.len() != unpacked {
-            return Err(Error::Decompress(format!("{}: got {} bytes, header says {unpacked}", e.name, out.len())));
+            return Err(Error::Decompress(format!(
+                "{}: got {} bytes, header says {unpacked}",
+                e.name,
+                out.len()
+            )));
         }
         Ok(out)
     }
 
     /// Extract by path.
     pub fn extract_path(&self, path: &str) -> Result<Vec<u8>> {
-        let idx = self.find(path).ok_or_else(|| Error::NotFound(path.to_string()))?;
+        let idx = self
+            .find(path)
+            .ok_or_else(|| Error::NotFound(path.to_string()))?;
         self.extract(idx)
     }
 }
@@ -241,20 +272,31 @@ pub(crate) mod tests {
             let (dir, file) = path.rsplit_once('\\').unwrap();
             match folders.iter_mut().find(|(d, _)| d == dir) {
                 Some((_, v)) => v.push((file.to_string(), data.to_vec(), *compress)),
-                None => folders.push((dir.to_string(), vec![(file.to_string(), data.to_vec(), *compress)])),
+                None => folders.push((
+                    dir.to_string(),
+                    vec![(file.to_string(), data.to_vec(), *compress)],
+                )),
             }
         }
         let file_count: usize = folders.iter().map(|(_, v)| v.len()).sum();
         let folder_names_len: usize = folders.iter().map(|(d, _)| d.len() + 1).sum();
-        let file_names_len: usize = folders.iter().flat_map(|(_, v)| v.iter()).map(|(f, _, _)| f.len() + 1).sum();
+        let file_names_len: usize = folders
+            .iter()
+            .flat_map(|(_, v)| v.iter())
+            .map(|(f, _, _)| f.len() + 1)
+            .sum();
         let default_compressed = archive_flags & flags::COMPRESSED != 0;
 
-        let records_end = 36 + folders.len() * 16 + folders.len() + folder_names_len + file_count * 16;
+        let records_end =
+            36 + folders.len() * 16 + folders.len() + folder_names_len + file_count * 16;
         let mut data_at = records_end + file_names_len;
         let mut blobs = Vec::new();
         let mut w = Writer::new();
         w.bytes(b"BSA\0").u32(104).u32(36).u32(archive_flags);
-        w.u32(folders.len() as u32).u32(file_count as u32).u32(folder_names_len as u32).u32(file_names_len as u32);
+        w.u32(folders.len() as u32)
+            .u32(file_count as u32)
+            .u32(folder_names_len as u32)
+            .u32(file_names_len as u32);
         w.u16(0).u16(0);
         for (_, v) in &folders {
             w.u64(0).u32(v.len() as u32).u32(0);
@@ -270,7 +312,8 @@ pub(crate) mod tests {
                 }
                 if *compress {
                     blob.extend_from_slice(&(data.len() as u32).to_le_bytes());
-                    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+                    let mut enc =
+                        flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
                     enc.write_all(data).unwrap();
                     blob.extend_from_slice(&enc.finish().unwrap());
                 } else {
@@ -312,17 +355,30 @@ pub(crate) mod tests {
         let bsa = Bsa::from_source(Box::new(bytes)).unwrap();
         assert_eq!(bsa.version, 104);
         assert_eq!(bsa.entries().len(), 3);
-        assert!(bsa.entries().iter().any(|e| e.name == "meshes\\clutter\\can01.nif" && !e.compressed));
+        assert!(
+            bsa.entries()
+                .iter()
+                .any(|e| e.name == "meshes\\clutter\\can01.nif" && !e.compressed)
+        );
         assert_eq!(bsa.extract_path("Textures/Clutter/Can01.dds").unwrap(), tex);
         assert_eq!(bsa.extract_path("meshes\\clutter\\can01.nif").unwrap(), nif);
-        assert_eq!(bsa.extract_path("textures\\clutter\\can01_n.dds").unwrap(), &tex[..100]);
+        assert_eq!(
+            bsa.extract_path("textures\\clutter\\can01_n.dds").unwrap(),
+            &tex[..100]
+        );
     }
 
     #[test]
     fn embedded_names_are_skipped() {
         let bytes = build_v104(
-            &[("textures\\a\\b.dds", b"payload", true), ("textures\\a\\c.dds", b"raw", false)],
-            flags::DIRECTORY_STRINGS | flags::FILE_STRINGS | flags::COMPRESSED | flags::EMBEDDED_NAMES,
+            &[
+                ("textures\\a\\b.dds", b"payload", true),
+                ("textures\\a\\c.dds", b"raw", false),
+            ],
+            flags::DIRECTORY_STRINGS
+                | flags::FILE_STRINGS
+                | flags::COMPRESSED
+                | flags::EMBEDDED_NAMES,
         );
         let bsa = Bsa::from_source(Box::new(bytes)).unwrap();
         assert_eq!(bsa.extract_path("textures\\a\\b.dds").unwrap(), b"payload");
@@ -331,9 +387,15 @@ pub(crate) mod tests {
 
     #[test]
     fn rejects_wrong_magic_and_version() {
-        assert!(matches!(Bsa::from_source(Box::new(b"BTDX".repeat(10))), Err(Error::BadMagic { .. })));
+        assert!(matches!(
+            Bsa::from_source(Box::new(b"BTDX".repeat(10))),
+            Err(Error::BadMagic { .. })
+        ));
         let mut bytes = build_v104(&[("a\\b", b"x", false)], 3);
         bytes[4] = 99;
-        assert!(matches!(Bsa::from_source(Box::new(bytes)), Err(Error::Unsupported(_))));
+        assert!(matches!(
+            Bsa::from_source(Box::new(bytes)),
+            Err(Error::Unsupported(_))
+        ));
     }
 }

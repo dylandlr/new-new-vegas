@@ -170,16 +170,28 @@ impl Base {
     fn write(&self, w: &mut Writer) {
         let v = self.version;
         w.u32(v).u32(self.tile_flags);
-        w.f32(self.uv_offset[0]).f32(self.uv_offset[1]).f32(self.uv_scale[0]).f32(self.uv_scale[1]);
+        w.f32(self.uv_offset[0])
+            .f32(self.uv_offset[1])
+            .f32(self.uv_scale[0])
+            .f32(self.uv_scale[1]);
         w.f32(self.alpha);
-        w.u8(self.alpha_blend.0).u32(self.alpha_blend.1).u32(self.alpha_blend.2);
+        w.u8(self.alpha_blend.0)
+            .u32(self.alpha_blend.1)
+            .u32(self.alpha_blend.2);
         w.u8(self.alpha_test_ref).bool8(self.alpha_test);
         w.bool8(self.z_buffer_write).bool8(self.z_buffer_test);
-        w.bool8(self.screen_space_reflections).bool8(self.wetness_ssr);
-        w.bool8(self.decal).bool8(self.two_sided).bool8(self.decal_no_fade).bool8(self.non_occluder);
-        w.bool8(self.refraction).bool8(self.refraction_falloff).f32(self.refraction_power);
+        w.bool8(self.screen_space_reflections)
+            .bool8(self.wetness_ssr);
+        w.bool8(self.decal)
+            .bool8(self.two_sided)
+            .bool8(self.decal_no_fade)
+            .bool8(self.non_occluder);
+        w.bool8(self.refraction)
+            .bool8(self.refraction_falloff)
+            .f32(self.refraction_power);
         if v < 10 {
-            w.bool8(self.environment_mapping).f32(self.environment_mapping_mask_scale);
+            w.bool8(self.environment_mapping)
+                .f32(self.environment_mapping_mask_scale);
         } else {
             w.bool8(self.depth_bias);
         }
@@ -512,21 +524,31 @@ impl Bgsm {
         }
         w.bool8(self.enable_editor_alpha_ref);
         if v >= 8 {
-            w.bool8(self.translucency).bool8(self.translucency_thick_object);
+            w.bool8(self.translucency)
+                .bool8(self.translucency_thick_object);
             w.bool8(self.translucency_mix_albedo_with_subsurface_color);
             w.vec3(self.translucency_subsurface_color);
-            w.f32(self.translucency_transmissive_scale).f32(self.translucency_turbulence);
+            w.f32(self.translucency_transmissive_scale)
+                .f32(self.translucency_turbulence);
         } else {
-            w.bool8(self.rim_lighting).f32(self.rim_power).f32(self.back_light_power);
-            w.bool8(self.subsurface_lighting).f32(self.subsurface_lighting_rolloff);
+            w.bool8(self.rim_lighting)
+                .f32(self.rim_power)
+                .f32(self.back_light_power);
+            w.bool8(self.subsurface_lighting)
+                .f32(self.subsurface_lighting_rolloff);
         }
         w.bool8(self.specular_enabled).vec3(self.specular_color);
-        w.f32(self.specular_mult).f32(self.smoothness).f32(self.fresnel_power);
-        w.f32(self.wetness_spec_scale).f32(self.wetness_spec_power_scale).f32(self.wetness_spec_minvar);
+        w.f32(self.specular_mult)
+            .f32(self.smoothness)
+            .f32(self.fresnel_power);
+        w.f32(self.wetness_spec_scale)
+            .f32(self.wetness_spec_power_scale)
+            .f32(self.wetness_spec_minvar);
         if v < 10 {
             w.f32(self.wetness_env_map_scale);
         }
-        w.f32(self.wetness_fresnel_power).f32(self.wetness_metalness);
+        w.f32(self.wetness_fresnel_power)
+            .f32(self.wetness_metalness);
         if v > 2 {
             w.bool8(self.pbr);
             if v >= 9 {
@@ -538,23 +560,34 @@ impl Bgsm {
         if self.emit_enabled {
             w.vec3(self.emittance_color);
         }
-        w.f32(self.emittance_mult).bool8(self.model_space_normals).bool8(self.external_emittance);
+        w.f32(self.emittance_mult)
+            .bool8(self.model_space_normals)
+            .bool8(self.external_emittance);
         if v >= 12 {
             w.f32(self.lum_emittance);
         }
         if v >= 13 {
-            w.bool8(self.use_adaptive_emissive).vec3(self.adaptive_emissive_exposure);
+            w.bool8(self.use_adaptive_emissive)
+                .vec3(self.adaptive_emissive_exposure);
         }
         if v < 8 {
             w.bool8(self.back_lighting);
         }
-        w.bool8(self.receive_shadows).bool8(self.hide_secret).bool8(self.cast_shadows);
-        w.bool8(self.dissolve_fade).bool8(self.assume_shadowmask).bool8(self.glowmap);
+        w.bool8(self.receive_shadows)
+            .bool8(self.hide_secret)
+            .bool8(self.cast_shadows);
+        w.bool8(self.dissolve_fade)
+            .bool8(self.assume_shadowmask)
+            .bool8(self.glowmap);
         if v < 7 {
-            w.bool8(self.environment_mapping_window).bool8(self.environment_mapping_eye);
+            w.bool8(self.environment_mapping_window)
+                .bool8(self.environment_mapping_eye);
         }
         w.bool8(self.hair).vec3(self.hair_tint_color);
-        w.bool8(self.tree).bool8(self.facegen).bool8(self.skin_tint).bool8(self.tessellate);
+        w.bool8(self.tree)
+            .bool8(self.facegen)
+            .bool8(self.skin_tint)
+            .bool8(self.tessellate);
         if v < 3 {
             for f in self.displacement_params {
                 w.f32(f);
@@ -592,7 +625,10 @@ impl Bgsm {
             ("flow", &self.flow_texture),
             ("distance_field_alpha", &self.distance_field_alpha_texture),
         ];
-        all.into_iter().filter(|(_, p)| !p.is_empty()).map(|(n, p)| (n, p.as_str())).collect()
+        all.into_iter()
+            .filter(|(_, p)| !p.is_empty())
+            .map(|(n, p)| (n, p.as_str()))
+            .collect()
     }
 }
 
@@ -773,7 +809,8 @@ impl Bgem {
             s(w, &self.glass_dirt_overlay);
             w.bool8(self.glass_enabled);
             if self.glass_enabled {
-                w.vec3(self.glass_fresnel_color).f32(self.glass_blur_scale_base);
+                w.vec3(self.glass_fresnel_color)
+                    .f32(self.glass_blur_scale_base);
                 if v >= 22 {
                     w.f32(self.glass_blur_scale_factor);
                 }
@@ -781,15 +818,22 @@ impl Bgem {
             }
         }
         if v >= 10 {
-            w.bool8(self.environment_mapping).f32(self.environment_mapping_mask_scale);
+            w.bool8(self.environment_mapping)
+                .f32(self.environment_mapping_mask_scale);
         }
-        w.bool8(self.blood_enabled).bool8(self.effect_lighting_enabled);
-        w.bool8(self.falloff_enabled).bool8(self.falloff_color_enabled);
-        w.bool8(self.grayscale_to_palette_alpha).bool8(self.soft_enabled);
+        w.bool8(self.blood_enabled)
+            .bool8(self.effect_lighting_enabled);
+        w.bool8(self.falloff_enabled)
+            .bool8(self.falloff_color_enabled);
+        w.bool8(self.grayscale_to_palette_alpha)
+            .bool8(self.soft_enabled);
         w.vec3(self.base_color).f32(self.base_color_scale);
         w.f32(self.falloff_start_angle).f32(self.falloff_stop_angle);
-        w.f32(self.falloff_start_opacity).f32(self.falloff_stop_opacity);
-        w.f32(self.lighting_influence).u8(self.envmap_min_lod).f32(self.soft_depth);
+        w.f32(self.falloff_start_opacity)
+            .f32(self.falloff_stop_opacity);
+        w.f32(self.lighting_influence)
+            .u8(self.envmap_min_lod)
+            .f32(self.soft_depth);
         if v >= 11 {
             w.vec3(self.emittance_color);
         }
@@ -818,7 +862,10 @@ impl Bgem {
             ("glass_roughness_scratch", &self.glass_roughness_scratch),
             ("glass_dirt_overlay", &self.glass_dirt_overlay),
         ];
-        all.into_iter().filter(|(_, p)| !p.is_empty()).map(|(n, p)| (n, p.as_str())).collect()
+        all.into_iter()
+            .filter(|(_, p)| !p.is_empty())
+            .map(|(n, p)| (n, p.as_str()))
+            .collect()
     }
 }
 
@@ -838,7 +885,10 @@ impl Material {
         let mut r = Reader::new(bytes);
         let sig = r.u32()?;
         if sig != SIG_BGSM && sig != SIG_BGEM {
-            return Err(Error::BadMagic { expected: "BGSM or BGEM", found: crate::reader::lossy(&sig.to_le_bytes()) });
+            return Err(Error::BadMagic {
+                expected: "BGSM or BGEM",
+                found: crate::reader::lossy(&sig.to_le_bytes()),
+            });
         }
         let base = Base::read(&mut r)?;
         let m = if sig == SIG_BGSM {
@@ -996,7 +1046,10 @@ mod tests {
         let mut bytes = Material::Bgsm(Box::new(Bgsm::new(2))).to_bytes();
         bytes.push(0);
         assert!(matches!(Material::parse(&bytes), Err(Error::Invalid(_))));
-        assert!(matches!(Material::parse(b"NOPE\x02\0\0\0"), Err(Error::BadMagic { .. })));
+        assert!(matches!(
+            Material::parse(b"NOPE\x02\0\0\0"),
+            Err(Error::BadMagic { .. })
+        ));
     }
 
     #[test]
@@ -1013,11 +1066,17 @@ mod tests {
     /// committed; this test is skipped when the variable is unset.
     #[test]
     fn real_samples_round_trip_if_present() {
-        let Ok(dir) = std::env::var("NNV_REAL_SAMPLES") else { return };
+        let Ok(dir) = std::env::var("NNV_REAL_SAMPLES") else {
+            return;
+        };
         let mut seen = 0;
         for entry in std::fs::read_dir(dir).unwrap() {
             let p = entry.unwrap().path();
-            let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            let ext = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
             if ext != "bgsm" && ext != "bgem" {
                 continue;
             }

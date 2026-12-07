@@ -87,8 +87,15 @@ impl Plugin {
 
     fn resolve(&self, raw: u32) -> FormKey {
         let idx = (raw >> 24) as usize;
-        let plugin = self.masters.get(idx).cloned().unwrap_or_else(|| self.name.clone());
-        FormKey { plugin, id: raw & 0x00FF_FFFF }
+        let plugin = self
+            .masters
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| self.name.clone());
+        FormKey {
+            plugin,
+            id: raw & 0x00FF_FFFF,
+        }
     }
 
     /// Parse a plugin held in memory. `name` is its file name (for form id resolution).
@@ -115,15 +122,22 @@ impl Plugin {
                 r.skip(16)?; // label, type, stamps; then descend into the contents
                 continue;
             }
-            let ty = std::str::from_utf8(ty).map_err(|_| Error::invalid(format!("non-text record type at {at:#x}")))?.to_string();
+            let ty = std::str::from_utf8(ty)
+                .map_err(|_| Error::invalid(format!("non-text record type at {at:#x}")))?
+                .to_string();
             let size = r.u32()? as usize;
             let flags = r.u32()?;
             let form = r.u32()?;
             r.skip(8)?;
-            let data = r.bytes(size).map_err(|_| Error::invalid(format!("{ty} record at {at:#x} runs past end of file")))?;
+            let data = r.bytes(size).map_err(|_| {
+                Error::invalid(format!("{ty} record at {at:#x} runs past end of file"))
+            })?;
             if first {
                 if ty != "TES4" && ty != "TES3" {
-                    return Err(Error::BadMagic { expected: "TES4 header record", found: ty });
+                    return Err(Error::BadMagic {
+                        expected: "TES4 header record",
+                        found: ty,
+                    });
                 }
                 first = false;
                 p.flags = flags;
@@ -139,12 +153,25 @@ impl Plugin {
                 continue;
             }
             // Skip bulky record types that never carry a model or a base reference.
-            if matches!(ty.as_str(), "CELL" | "WRLD" | "LAND" | "NAVM" | "NAVI" | "INFO" | "DIAL" | "QUST" | "SCPT" | "PACK") {
+            if matches!(
+                ty.as_str(),
+                "CELL"
+                    | "WRLD"
+                    | "LAND"
+                    | "NAVM"
+                    | "NAVI"
+                    | "INFO"
+                    | "DIAL"
+                    | "QUST"
+                    | "SCPT"
+                    | "PACK"
+            ) {
                 continue;
             }
             let unpacked;
             let data = if flags & FLAG_COMPRESSED != 0 {
-                unpacked = decompress(data).map_err(|e| Error::invalid(format!("{ty} {form:08X}: {e}")))?;
+                unpacked = decompress(data)
+                    .map_err(|e| Error::invalid(format!("{ty} {form:08X}: {e}")))?;
                 &unpacked[..]
             } else {
                 data
@@ -169,7 +196,9 @@ impl Plugin {
                             b"EDID" => edid = lossy_trim(fdata),
                             b"MODL" => model = lossy_trim(fdata),
                             b"ONAM" if fdata.len() >= 4 => {
-                                current = Some(p.resolve(u32::from_le_bytes([fdata[0], fdata[1], fdata[2], fdata[3]])));
+                                current = Some(p.resolve(u32::from_le_bytes([
+                                    fdata[0], fdata[1], fdata[2], fdata[3],
+                                ])));
                             }
                             b"DATA" => {
                                 if let Some(k) = current.take() {
@@ -197,7 +226,9 @@ impl Plugin {
                         match &fty {
                             b"EDID" => edid = lossy_trim(fdata),
                             b"MODL" if model.is_empty() => model = lossy_trim(fdata),
-                            b"MOD2" if model.is_empty() && ty == "ARMO" => model = lossy_trim(fdata),
+                            b"MOD2" if model.is_empty() && ty == "ARMO" => {
+                                model = lossy_trim(fdata)
+                            }
                             _ => {}
                         }
                     }
@@ -221,7 +252,10 @@ impl Plugin {
 
 fn decompress(data: &[u8]) -> std::io::Result<Vec<u8>> {
     if data.len() < 4 {
-        return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "compressed record shorter than its size field"));
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "compressed record shorter than its size field",
+        ));
     }
     let n = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
     let mut out = Vec::with_capacity(n.min(64 << 20));
@@ -320,14 +354,25 @@ pub(crate) mod tests {
 
     pub(crate) fn record(ty: &[u8; 4], flags: u32, form: u32, data: &[u8]) -> Vec<u8> {
         let mut w = Writer::new();
-        w.bytes(ty).u32(data.len() as u32).u32(flags).u32(form).u32(0).u16(131).u16(0);
+        w.bytes(ty)
+            .u32(data.len() as u32)
+            .u32(flags)
+            .u32(form)
+            .u32(0)
+            .u16(131)
+            .u16(0);
         w.bytes(data);
         w.into_inner()
     }
 
     pub(crate) fn group(label: &[u8; 4], contents: &[u8]) -> Vec<u8> {
         let mut w = Writer::new();
-        w.bytes(b"GRUP").u32((24 + contents.len()) as u32).bytes(label).i32(0).u32(0).u32(0);
+        w.bytes(b"GRUP")
+            .u32((24 + contents.len()) as u32)
+            .bytes(label)
+            .i32(0)
+            .u32(0)
+            .u32(0);
         w.bytes(contents);
         w.into_inner()
     }
@@ -349,7 +394,11 @@ pub(crate) mod tests {
 
         let mut stat = Writer::new();
         field(&mut stat, b"EDID", &zstr("NVBarrel01"));
-        field(&mut stat, b"MODL", &zstr("Fallout34\\Clutter\\Barrel01.nif"));
+        field(
+            &mut stat,
+            b"MODL",
+            &zstr("Fallout34\\Clutter\\Barrel01.nif"),
+        );
         let stat_rec = record(b"STAT", 0, 0x0100_0800, &stat.into_inner());
 
         // A compressed STAT.
@@ -405,13 +454,25 @@ pub(crate) mod tests {
         let p = Plugin::parse("NNVTest.esp", &sample_plugin()).unwrap();
         assert_eq!(p.masters, vec!["fallout4.esm"]);
         assert_eq!(p.objects.len(), 3);
-        let barrel = FormKey { plugin: "nnvtest.esp".into(), id: 0x800 };
-        let sign = FormKey { plugin: "nnvtest.esp".into(), id: 0x801 };
-        let master_obj = FormKey { plugin: "fallout4.esm".into(), id: 0x1234 };
+        let barrel = FormKey {
+            plugin: "nnvtest.esp".into(),
+            id: 0x800,
+        };
+        let sign = FormKey {
+            plugin: "nnvtest.esp".into(),
+            id: 0x801,
+        };
+        let master_obj = FormKey {
+            plugin: "fallout4.esm".into(),
+            id: 0x1234,
+        };
         assert_eq!(p.placements[&barrel], 2, "deleted refs are skipped");
         assert_eq!(p.placements[&sign], 1, "XXXX size override handled");
         assert_eq!(p.placements[&master_obj], 1);
-        assert_eq!(p.objects[1].model, "meshes/fallout34/signs/vegas.nif", "compressed record decoded");
+        assert_eq!(
+            p.objects[1].model, "meshes/fallout34/signs/vegas.nif",
+            "compressed record decoded"
+        );
         assert_eq!(p.record_counts["REFR"], 7);
     }
 
@@ -421,7 +482,10 @@ pub(crate) mod tests {
         let uses = model_placements(&[p]);
         // 2 direct + 2 pile placements x 3 barrels each.
         assert_eq!(uses["meshes/fallout34/clutter/barrel01.nif"].placements, 8);
-        assert_eq!(uses["meshes/fallout34/clutter/barrel01.nif"].editor_ids, vec!["NVBarrel01"]);
+        assert_eq!(
+            uses["meshes/fallout34/clutter/barrel01.nif"].editor_ids,
+            vec!["NVBarrel01"]
+        );
         assert_eq!(uses["meshes/scol/nvbarrelpile.nif"].placements, 2);
     }
 
@@ -429,6 +493,9 @@ pub(crate) mod tests {
     fn rejects_non_plugins() {
         assert!(Plugin::parse("x.esp", b"BTDX\x01\0\0\0").is_err());
         let bad = record(b"STAT", 0, 1, &[]);
-        assert!(matches!(Plugin::parse("x.esp", &bad), Err(Error::BadMagic { .. })));
+        assert!(matches!(
+            Plugin::parse("x.esp", &bad),
+            Err(Error::BadMagic { .. })
+        ));
     }
 }

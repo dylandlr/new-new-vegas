@@ -119,21 +119,37 @@ impl Nif {
 
     /// Parse a complete file.
     pub fn parse(bytes: &[u8]) -> Result<Nif> {
-        let nl = bytes.iter().take(128).position(|&b| b == b'\n').ok_or_else(|| Error::BadMagic {
-            expected: "Gamebryo/NetImmerse header line",
-            found: lossy(&bytes[..bytes.len().min(20)]),
-        })?;
+        let nl = bytes
+            .iter()
+            .take(128)
+            .position(|&b| b == b'\n')
+            .ok_or_else(|| Error::BadMagic {
+                expected: "Gamebryo/NetImmerse header line",
+                found: lossy(&bytes[..bytes.len().min(20)]),
+            })?;
         let header_string = lossy(&bytes[..nl]);
-        if !header_string.starts_with("Gamebryo File Format") && !header_string.starts_with("NetImmerse File Format") {
-            return Err(Error::BadMagic { expected: "Gamebryo/NetImmerse header line", found: header_string });
+        if !header_string.starts_with("Gamebryo File Format")
+            && !header_string.starts_with("NetImmerse File Format")
+        {
+            return Err(Error::BadMagic {
+                expected: "Gamebryo/NetImmerse header line",
+                found: header_string,
+            });
         }
         let mut r = Reader::new(bytes);
         r.seek(nl + 1)?;
         let version = r.u32()?;
         if version < ver(20, 0, 0, 4) {
-            return Err(Error::unsupported(format!("NIF version {}", ver_string(version))));
+            return Err(Error::unsupported(format!(
+                "NIF version {}",
+                ver_string(version)
+            )));
         }
-        let endian = if version >= ver(20, 0, 0, 3) { r.u8()? } else { 1 };
+        let endian = if version >= ver(20, 0, 0, 3) {
+            r.u8()?
+        } else {
+            1
+        };
         if endian != 1 {
             return Err(Error::unsupported("big-endian NIF"));
         }
@@ -152,18 +168,36 @@ impl Nif {
             };
             let author = export(&mut r)?;
             let unknown_int = if bsv > 130 { Some(r.u32()?) } else { None };
-            let process_script = if bsv < 131 { Some(export(&mut r)?) } else { None };
+            let process_script = if bsv < 131 {
+                Some(export(&mut r)?)
+            } else {
+                None
+            };
             let export_script = export(&mut r)?;
             if bsv >= 170 {
                 return Err(Error::unsupported("Starfield NIF (stream 170+)"));
             }
-            let max_filepath = if bsv >= 103 { Some(export(&mut r)?) } else { None };
-            Some(BsHeader { version: bsv, author, unknown_int, process_script, export_script, max_filepath })
+            let max_filepath = if bsv >= 103 {
+                Some(export(&mut r)?)
+            } else {
+                None
+            };
+            Some(BsHeader {
+                version: bsv,
+                author,
+                unknown_int,
+                process_script,
+                export_script,
+                max_filepath,
+            })
         } else {
             None
         };
         if num_blocks > bytes.len() {
-            return Err(Error::invalid(format!("{num_blocks} blocks cannot fit in {} bytes", bytes.len())));
+            return Err(Error::invalid(format!(
+                "{num_blocks} blocks cannot fit in {} bytes",
+                bytes.len()
+            )));
         }
         let nt = r.u16()? as usize;
         let mut block_types = Vec::with_capacity(nt);
@@ -174,7 +208,9 @@ impl Nif {
         for _ in 0..num_blocks {
             let t = r.u16()?;
             if (t & 0x7FFF) as usize >= nt {
-                return Err(Error::invalid(format!("block type index {t} out of range ({nt} types)")));
+                return Err(Error::invalid(format!(
+                    "block type index {t} out of range ({nt} types)"
+                )));
             }
             block_type_index.push(t);
         }
@@ -191,7 +227,10 @@ impl Nif {
         let ns = r.u32()? as usize;
         let _max_len = r.u32()?;
         if ns > bytes.len() {
-            return Err(Error::invalid(format!("{ns} strings cannot fit in {} bytes", bytes.len())));
+            return Err(Error::invalid(format!(
+                "{ns} strings cannot fit in {} bytes",
+                bytes.len()
+            )));
         }
         let mut strings = Vec::with_capacity(ns);
         for _ in 0..ns {
@@ -205,7 +244,10 @@ impl Nif {
         let mut blocks = Vec::with_capacity(num_blocks);
         for (i, &n) in sizes.iter().enumerate() {
             let b = r.bytes(n).map_err(|_| {
-                Error::invalid(format!("block {i} ({}) of {n} bytes runs past end of file", block_types[(block_type_index[i] & 0x7FFF) as usize]))
+                Error::invalid(format!(
+                    "block {i} ({}) of {n} bytes runs past end of file",
+                    block_types[(block_type_index[i] & 0x7FFF) as usize]
+                ))
             })?;
             blocks.push(b.to_vec());
         }
@@ -262,7 +304,13 @@ impl Nif {
             w.u32(b.len() as u32);
         }
         w.u32(self.strings.len() as u32);
-        w.u32(self.strings.iter().map(|s| to_bytes(s).len()).max().unwrap_or(0) as u32);
+        w.u32(
+            self.strings
+                .iter()
+                .map(|s| to_bytes(s).len())
+                .max()
+                .unwrap_or(0) as u32,
+        );
         for s in &self.strings {
             w.sized_string_u32(s, false);
         }
@@ -303,7 +351,10 @@ impl Nif {
 
     /// Rewrite the paths inside every `BSShaderTextureSet` block. Returns how
     /// many paths changed.
-    pub fn rewrite_texture_sets(&mut self, mut f: impl FnMut(&str) -> Option<String>) -> Result<usize> {
+    pub fn rewrite_texture_sets(
+        &mut self,
+        mut f: impl FnMut(&str) -> Option<String>,
+    ) -> Result<usize> {
         let mut changed = 0;
         for i in 0..self.blocks.len() {
             if self.block_type(i) != "BSShaderTextureSet" {
@@ -351,7 +402,10 @@ impl Nif {
             if ty.starts_with("bhk") {
                 s.has_collision = true;
             }
-            if matches!(ty.as_str(), "NiSkinInstance" | "BSDismemberSkinInstance" | "BSSkinInstance") {
+            if matches!(
+                ty.as_str(),
+                "NiSkinInstance" | "BSDismemberSkinInstance" | "BSSkinInstance"
+            ) {
                 s.skinned = true;
             }
             let b = &self.blocks[i];
@@ -373,8 +427,8 @@ impl Nif {
                         bounds.merge(&g.bounds);
                     })
                 }
-                "BSLightingShaderProperty" | "BSEffectShaderProperty" => {
-                    read_net_name(b, bs, &ty).map(|(name, _)| {
+                "BSLightingShaderProperty" | "BSEffectShaderProperty" => read_net_name(b, bs, &ty)
+                    .map(|(name, _)| {
                         if let Some(n) = self.string(name) {
                             let lower = n.to_ascii_lowercase();
                             if lower.ends_with(".bgsm") || lower.ends_with(".bgem") {
@@ -386,9 +440,10 @@ impl Nif {
                                 s.textures.extend(t);
                             }
                         }
-                    })
+                    }),
+                "BSShaderNoLightingProperty" => {
+                    read_no_lighting_texture(b, bs).map(|t| s.textures.push(t))
                 }
-                "BSShaderNoLightingProperty" => read_no_lighting_texture(b, bs).map(|t| s.textures.push(t)),
                 "NiSourceTexture" => read_source_texture(b, bs).map(|idx| {
                     if let Some(t) = idx.and_then(|i| self.string(i)) {
                         s.textures.push(t.to_string());
@@ -412,7 +467,13 @@ impl Nif {
 
 /// Dotted version string.
 pub fn ver_string(v: u32) -> String {
-    format!("{}.{}.{}.{}", v >> 24, (v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF)
+    format!(
+        "{}.{}.{}.{}",
+        v >> 24,
+        (v >> 16) & 0xFF,
+        (v >> 8) & 0xFF,
+        v & 0xFF
+    )
 }
 
 /// What a mesh contains, for inventory and matching.
@@ -461,7 +522,8 @@ impl Default for Game {
 impl Summary {
     /// Largest extent of the bounds, a rough size for matching like with like.
     pub fn size(&self) -> Option<f32> {
-        self.bounds.map(|b| (b[3] - b[0]).max(b[4] - b[1]).max(b[5] - b[2]))
+        self.bounds
+            .map(|b| (b[3] - b[0]).max(b[4] - b[1]).max(b[5] - b[2]))
     }
 }
 
@@ -473,7 +535,11 @@ struct Bounds {
 
 impl Bounds {
     fn empty() -> Bounds {
-        Bounds { min: [f32::MAX; 3], max: [f32::MIN; 3], any: false }
+        Bounds {
+            min: [f32::MAX; 3],
+            max: [f32::MIN; 3],
+            any: false,
+        }
     }
     fn add(&mut self, p: [f32; 3]) {
         if p.iter().any(|v| !v.is_finite()) {
@@ -492,7 +558,14 @@ impl Bounds {
         }
     }
     fn finish(&self) -> Option<[f32; 6]> {
-        self.any.then_some([self.min[0], self.min[1], self.min[2], self.max[0], self.max[1], self.max[2]])
+        self.any.then_some([
+            self.min[0],
+            self.min[1],
+            self.min[2],
+            self.max[0],
+            self.max[1],
+            self.max[2],
+        ])
     }
 }
 
@@ -510,7 +583,11 @@ fn read_net_name(b: &[u8], bs: u32, ty: &str) -> Result<(u32, usize)> {
     }
     let name = r.u32()?;
     let n_extra = r.u32()? as usize;
-    r.skip(n_extra.checked_mul(4).ok_or_else(|| Error::invalid("extra data count overflow"))?)?;
+    r.skip(
+        n_extra
+            .checked_mul(4)
+            .ok_or_else(|| Error::invalid("extra data count overflow"))?,
+    )?;
     r.i32()?; // controller
     Ok((name, r.pos()))
 }
@@ -527,7 +604,10 @@ fn skip_av_object(b: &[u8], start: usize, bs: u32) -> Result<usize> {
     r.skip(12 + 36 + 4)?; // translation, rotation, scale
     if bs <= 34 {
         let n = r.u32()? as usize;
-        r.skip(n.checked_mul(4).ok_or_else(|| Error::invalid("property count overflow"))?)?;
+        r.skip(
+            n.checked_mul(4)
+                .ok_or_else(|| Error::invalid("property count overflow"))?,
+        )?;
     }
     r.i32()?; // collision object
     Ok(r.pos())
@@ -552,7 +632,11 @@ fn read_bs_tri_shape(b: &[u8], bs: u32) -> Result<Geometry> {
         bounds.add([center[0] - radius, center[1] - radius, center[2] - radius]);
         bounds.add([center[0] + radius, center[1] + radius, center[2] + radius]);
     }
-    Ok(Geometry { vertices, triangles, bounds })
+    Ok(Geometry {
+        vertices,
+        triangles,
+        bounds,
+    })
 }
 
 fn read_geometry_data(b: &[u8], bs: u32, strips: bool) -> Result<Geometry> {
@@ -592,7 +676,11 @@ fn read_geometry_data(b: &[u8], bs: u32, strips: bool) -> Result<Geometry> {
         // NiTriStripsData stores the strip count; the triangle count above is authoritative.
         let _ = r.u16();
     }
-    Ok(Geometry { vertices: n as u32, triangles, bounds })
+    Ok(Geometry {
+        vertices: n as u32,
+        triangles,
+        bounds,
+    })
 }
 
 fn read_texture_set(b: &[u8]) -> Result<Vec<String>> {
@@ -657,7 +745,12 @@ pub(crate) mod tests {
     /// table) and a BSShaderTextureSet.
     pub(crate) fn fo4_mesh() -> Vec<u8> {
         let strings = ["Scene Root", "Can01:0", "Materials\\Clutter\\Can01.BGSM"];
-        let types = ["NiNode", "BSTriShape", "BSLightingShaderProperty", "BSShaderTextureSet"];
+        let types = [
+            "NiNode",
+            "BSTriShape",
+            "BSLightingShaderProperty",
+            "BSShaderTextureSet",
+        ];
         let mut blocks: Vec<Vec<u8>> = Vec::new();
         // NiNode: NET(name, 0 extra, ctrl -1) AV(flags, T, R, S, coll -1) children(1: [1]) (no effects in FO4)
         let mut b = Writer::new();
@@ -700,7 +793,10 @@ pub(crate) mod tests {
 
         let mut w = Writer::new();
         w.bytes(b"Gamebryo File Format, Version 20.2.0.7\n");
-        w.u32(ver(20, 2, 0, 7)).u8(1).u32(12).u32(blocks.len() as u32);
+        w.u32(ver(20, 2, 0, 7))
+            .u8(1)
+            .u32(12)
+            .u32(blocks.len() as u32);
         w.u32(130);
         w.u8(4).bytes(b"nnv\0"); // author
         w.u8(1).bytes(b"\0"); // process script
@@ -730,7 +826,12 @@ pub(crate) mod tests {
 
     /// Minimal FNV mesh: NiTriShape + NiTriShapeData (3 vertices, 1 triangle) + texture set.
     pub(crate) fn fnv_mesh() -> Vec<u8> {
-        let types = ["NiTriShape", "NiTriShapeData", "BSShaderTextureSet", "bhkCollisionObject"];
+        let types = [
+            "NiTriShape",
+            "NiTriShapeData",
+            "BSShaderTextureSet",
+            "bhkCollisionObject",
+        ];
         let mut blocks: Vec<Vec<u8>> = Vec::new();
         // NiTriShape body is not decoded; any bytes will do.
         blocks.push(vec![0u8; 8]);
@@ -764,7 +865,10 @@ pub(crate) mod tests {
 
         let mut w = Writer::new();
         w.bytes(b"Gamebryo File Format, Version 20.2.0.7\n");
-        w.u32(ver(20, 2, 0, 7)).u8(1).u32(11).u32(blocks.len() as u32);
+        w.u32(ver(20, 2, 0, 7))
+            .u8(1)
+            .u32(11)
+            .u32(blocks.len() as u32);
         w.u32(34);
         w.u8(1).bytes(b"\0");
         w.u8(1).bytes(b"\0");
@@ -814,20 +918,35 @@ pub(crate) mod tests {
         assert_eq!((s.vertices, s.triangles), (3, 1));
         assert_eq!(s.bounds, Some([-1.0, 0.0, 0.0, 1.0, 2.0, 3.0]));
         assert!(s.has_collision);
-        assert!(s.textures.contains(&"textures\\clutter\\can01.dds".to_string()));
+        assert!(
+            s.textures
+                .contains(&"textures\\clutter\\can01.dds".to_string())
+        );
     }
 
     #[test]
     fn rewriting_strings_and_texture_sets_keeps_file_valid() {
         let mut nif = Nif::parse(&fo4_mesh()).unwrap();
-        let n = nif.rewrite_strings(|s| s.to_ascii_lowercase().ends_with(".bgsm").then(|| "Materials\\NNV\\Can01_new.bgsm".to_string()));
+        let n = nif.rewrite_strings(|s| {
+            s.to_ascii_lowercase()
+                .ends_with(".bgsm")
+                .then(|| "Materials\\NNV\\Can01_new.bgsm".to_string())
+        });
         assert_eq!(n, 1);
-        let m = nif.rewrite_texture_sets(|t| t.contains("_d.dds").then(|| "textures\\nnv\\can01_upscaled_d.dds".into())).unwrap();
+        let m = nif
+            .rewrite_texture_sets(|t| {
+                t.contains("_d.dds")
+                    .then(|| "textures\\nnv\\can01_upscaled_d.dds".into())
+            })
+            .unwrap();
         assert_eq!(m, 1);
         let again = Nif::parse(&nif.to_bytes()).unwrap();
         let s = again.summary();
         assert_eq!(s.materials, vec!["Materials\\NNV\\Can01_new.bgsm"]);
-        assert!(s.textures.contains(&"textures\\nnv\\can01_upscaled_d.dds".to_string()));
+        assert!(
+            s.textures
+                .contains(&"textures\\nnv\\can01_upscaled_d.dds".to_string())
+        );
     }
 
     #[test]
@@ -841,11 +960,17 @@ pub(crate) mod tests {
 
     #[test]
     fn real_samples_round_trip_if_present() {
-        let Ok(dir) = std::env::var("NNV_REAL_SAMPLES") else { return };
+        let Ok(dir) = std::env::var("NNV_REAL_SAMPLES") else {
+            return;
+        };
         let mut seen = 0;
         for entry in std::fs::read_dir(dir).unwrap() {
             let p = entry.unwrap().path();
-            if p.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("nif")) != Some(true) {
+            if p.extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("nif"))
+                != Some(true)
+            {
                 continue;
             }
             let bytes = std::fs::read(&p).unwrap();

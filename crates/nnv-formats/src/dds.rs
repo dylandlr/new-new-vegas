@@ -178,7 +178,11 @@ impl Format {
     /// Bytes per pixel for uncompressed formats.
     pub fn pixel_bytes(self) -> Option<usize> {
         match self {
-            Format::Rgba8 | Format::Rgba8Srgb | Format::Bgra8 | Format::Bgra8Srgb | Format::Bgrx8 => Some(4),
+            Format::Rgba8
+            | Format::Rgba8Srgb
+            | Format::Bgra8
+            | Format::Bgra8Srgb
+            | Format::Bgrx8 => Some(4),
             Format::Bgr8 => Some(3),
             Format::Rg8 => Some(2),
             Format::R8 | Format::A8 => Some(1),
@@ -337,11 +341,16 @@ pub fn parse_header(bytes: &[u8]) -> Result<DdsInfo> {
     let mut r = Reader::new(bytes);
     let magic = r.u32()?;
     if magic != DDS_MAGIC {
-        return Err(Error::BadMagic { expected: "DDS ", found: format!("{magic:#010x}") });
+        return Err(Error::BadMagic {
+            expected: "DDS ",
+            found: format!("{magic:#010x}"),
+        });
     }
     let size = r.u32()?;
     if size != 124 {
-        return Err(Error::invalid(format!("DDS header size is {size}, expected 124")));
+        return Err(Error::invalid(format!(
+            "DDS header size is {size}, expected 124"
+        )));
     }
     let _flags = r.u32()?;
     let height = r.u32()?;
@@ -353,7 +362,9 @@ pub fn parse_header(bytes: &[u8]) -> Result<DdsInfo> {
     // DDS_PIXELFORMAT
     let pf_size = r.u32()?;
     if pf_size != 32 {
-        return Err(Error::invalid(format!("DDS pixel format size is {pf_size}, expected 32")));
+        return Err(Error::invalid(format!(
+            "DDS pixel format size is {pf_size}, expected 32"
+        )));
     }
     let pf_flags = r.u32()?;
     let four = r.u32()?;
@@ -417,12 +428,23 @@ pub fn parse_header(bytes: &[u8]) -> Result<DdsInfo> {
     })
 }
 
-fn legacy_masks_to_format(flags: u32, bits: u32, rm: u32, gm: u32, bm: u32, am: u32) -> Result<Format> {
+fn legacy_masks_to_format(
+    flags: u32,
+    bits: u32,
+    rm: u32,
+    gm: u32,
+    bm: u32,
+    am: u32,
+) -> Result<Format> {
     let has_alpha = flags & DDPF_ALPHAPIXELS != 0;
     let rgb = flags & (DDPF_RGB | DDPF_BUMPDUDV) != 0;
     match (bits, rm, gm, bm) {
         (32, 0x00FF_0000, 0x0000_FF00, 0x0000_00FF) if rgb => {
-            Ok(if has_alpha && am == 0xFF00_0000 { Format::Bgra8 } else { Format::Bgrx8 })
+            Ok(if has_alpha && am == 0xFF00_0000 {
+                Format::Bgra8
+            } else {
+                Format::Bgrx8
+            })
         }
         (32, 0x0000_00FF, 0x0000_FF00, 0x00FF_0000) if rgb => Ok(Format::Rgba8),
         (24, 0x00FF_0000, 0x0000_FF00, 0x0000_00FF) if rgb => Ok(Format::Bgr8),
@@ -444,7 +466,14 @@ pub fn build_header(info: &DdsInfo) -> Result<Vec<u8>> {
     #[derive(Clone, Copy)]
     enum Pf {
         FourCc(u32),
-        Masks { flags: u32, bits: u32, r: u32, g: u32, b: u32, a: u32 },
+        Masks {
+            flags: u32,
+            bits: u32,
+            r: u32,
+            g: u32,
+            b: u32,
+            a: u32,
+        },
     }
     let legacy = match info.format {
         Format::Bc1 => Some(Pf::FourCc(fourcc(b"DXT1"))),
@@ -462,7 +491,14 @@ pub fn build_header(info: &DdsInfo) -> Result<Vec<u8>> {
             b: 0x0000_00FF,
             a: 0xFF00_0000,
         }),
-        Format::Bgrx8 => Some(Pf::Masks { flags: DDPF_RGB, bits: 32, r: 0x00FF_0000, g: 0x0000_FF00, b: 0x0000_00FF, a: 0 }),
+        Format::Bgrx8 => Some(Pf::Masks {
+            flags: DDPF_RGB,
+            bits: 32,
+            r: 0x00FF_0000,
+            g: 0x0000_FF00,
+            b: 0x0000_00FF,
+            a: 0,
+        }),
         Format::Rgba8 => Some(Pf::Masks {
             flags: DDPF_RGB | DDPF_ALPHAPIXELS,
             bits: 32,
@@ -471,14 +507,38 @@ pub fn build_header(info: &DdsInfo) -> Result<Vec<u8>> {
             b: 0x00FF_0000,
             a: 0xFF00_0000,
         }),
-        Format::Bgr8 => Some(Pf::Masks { flags: DDPF_RGB, bits: 24, r: 0x00FF_0000, g: 0x0000_FF00, b: 0x0000_00FF, a: 0 }),
-        Format::R8 => Some(Pf::Masks { flags: DDPF_LUMINANCE, bits: 8, r: 0xFF, g: 0, b: 0, a: 0 }),
-        Format::A8 => Some(Pf::Masks { flags: DDPF_ALPHA, bits: 8, r: 0, g: 0, b: 0, a: 0xFF }),
+        Format::Bgr8 => Some(Pf::Masks {
+            flags: DDPF_RGB,
+            bits: 24,
+            r: 0x00FF_0000,
+            g: 0x0000_FF00,
+            b: 0x0000_00FF,
+            a: 0,
+        }),
+        Format::R8 => Some(Pf::Masks {
+            flags: DDPF_LUMINANCE,
+            bits: 8,
+            r: 0xFF,
+            g: 0,
+            b: 0,
+            a: 0,
+        }),
+        Format::A8 => Some(Pf::Masks {
+            flags: DDPF_ALPHA,
+            bits: 8,
+            r: 0,
+            g: 0,
+            b: 0,
+            a: 0xFF,
+        }),
         _ => None,
     };
     let use_dx10 = info.dx10_header || info.array_size > 1 || legacy.is_none();
     if use_dx10 && info.format.dxgi().is_none() {
-        return Err(Error::unsupported(format!("{} has no DXGI format for a DX10 header", info.format.name())));
+        return Err(Error::unsupported(format!(
+            "{} has no DXGI format for a DX10 header",
+            info.format.name()
+        )));
     }
 
     let (w, h) = (info.width.max(1), info.height.max(1));
@@ -498,7 +558,12 @@ pub fn build_header(info: &DdsInfo) -> Result<Vec<u8>> {
     }
 
     let mut out = Writer::new();
-    out.u32(DDS_MAGIC).u32(124).u32(flags).u32(h).u32(w).u32(pitch_or_linear);
+    out.u32(DDS_MAGIC)
+        .u32(124)
+        .u32(flags)
+        .u32(h)
+        .u32(w)
+        .u32(pitch_or_linear);
     out.u32(0); // depth
     out.u32(info.mip_count.max(1));
     for _ in 0..11 {
@@ -507,13 +572,35 @@ pub fn build_header(info: &DdsInfo) -> Result<Vec<u8>> {
     out.u32(32);
     match (use_dx10, legacy) {
         (false, Some(Pf::FourCc(cc))) => {
-            out.u32(DDPF_FOURCC).u32(cc).u32(0).u32(0).u32(0).u32(0).u32(0);
+            out.u32(DDPF_FOURCC)
+                .u32(cc)
+                .u32(0)
+                .u32(0)
+                .u32(0)
+                .u32(0)
+                .u32(0);
         }
-        (false, Some(Pf::Masks { flags, bits, r, g, b, a })) => {
+        (
+            false,
+            Some(Pf::Masks {
+                flags,
+                bits,
+                r,
+                g,
+                b,
+                a,
+            }),
+        ) => {
             out.u32(flags).u32(0).u32(bits).u32(r).u32(g).u32(b).u32(a);
         }
         _ => {
-            out.u32(DDPF_FOURCC).u32(fourcc(b"DX10")).u32(0).u32(0).u32(0).u32(0).u32(0);
+            out.u32(DDPF_FOURCC)
+                .u32(fourcc(b"DX10"))
+                .u32(0)
+                .u32(0)
+                .u32(0)
+                .u32(0)
+                .u32(0);
         }
     }
     let mut caps = DDSCAPS_TEXTURE;
@@ -529,7 +616,11 @@ pub fn build_header(info: &DdsInfo) -> Result<Vec<u8>> {
     if use_dx10 {
         out.u32(info.format.dxgi().unwrap_or(0))
             .u32(DDS_DIMENSION_TEXTURE2D)
-            .u32(if info.cubemap { DDS_RESOURCE_MISC_TEXTURECUBE } else { 0 })
+            .u32(if info.cubemap {
+                DDS_RESOURCE_MISC_TEXTURECUBE
+            } else {
+                0
+            })
             .u32(info.array_size.max(1))
             .u32(0);
     }
@@ -555,7 +646,11 @@ impl Image {
         for _ in 0..n {
             data.extend_from_slice(&rgba);
         }
-        Image { width, height, data }
+        Image {
+            width,
+            height,
+            data,
+        }
     }
 
     /// Build an image by evaluating `f(x, y)` for every pixel.
@@ -566,7 +661,11 @@ impl Image {
                 data.extend_from_slice(&f(x, y));
             }
         }
-        Image { width, height, data }
+        Image {
+            width,
+            height,
+            data,
+        }
     }
 
     /// Read one pixel. Coordinates are clamped to the image.
@@ -574,7 +673,12 @@ impl Image {
         let x = x.min(self.width.saturating_sub(1)) as usize;
         let y = y.min(self.height.saturating_sub(1)) as usize;
         let i = (y * self.width as usize + x) * 4;
-        [self.data[i], self.data[i + 1], self.data[i + 2], self.data[i + 3]]
+        [
+            self.data[i],
+            self.data[i + 1],
+            self.data[i + 2],
+            self.data[i + 3],
+        ]
     }
 
     /// Write one pixel. Out-of-range coordinates are ignored.
@@ -611,7 +715,12 @@ impl Image {
                 let fx = ((x as f32 + 0.5) * sw / width as f32 - 0.5).max(0.0);
                 let x0 = fx.floor() as u32;
                 let tx = fx - x0 as f32;
-                let (a, b, c, d) = (self.get(x0, y0), self.get(x0 + 1, y0), self.get(x0, y0 + 1), self.get(x0 + 1, y0 + 1));
+                let (a, b, c, d) = (
+                    self.get(x0, y0),
+                    self.get(x0 + 1, y0),
+                    self.get(x0, y0 + 1),
+                    self.get(x0 + 1, y0 + 1),
+                );
                 let mut px = [0u8; 4];
                 for i in 0..4 {
                     let top = a[i] as f32 * (1.0 - tx) + b[i] as f32 * tx;
@@ -640,15 +749,29 @@ impl Image {
                 match mode {
                     MipFilter::Linear => {
                         for i in 0..4 {
-                            px[i] = ((s[0][i] as u32 + s[1][i] as u32 + s[2][i] as u32 + s[3][i] as u32 + 2) / 4) as u8;
+                            px[i] = ((s[0][i] as u32
+                                + s[1][i] as u32
+                                + s[2][i] as u32
+                                + s[3][i] as u32
+                                + 2)
+                                / 4) as u8;
                         }
                     }
                     MipFilter::Srgb => {
                         for i in 0..3 {
-                            let lin: f32 = s.iter().map(|p| srgb_to_linear(p[i] as f32 / 255.0)).sum::<f32>() / 4.0;
+                            let lin: f32 = s
+                                .iter()
+                                .map(|p| srgb_to_linear(p[i] as f32 / 255.0))
+                                .sum::<f32>()
+                                / 4.0;
                             px[i] = (linear_to_srgb(lin) * 255.0).round().clamp(0.0, 255.0) as u8;
                         }
-                        px[3] = ((s[0][3] as u32 + s[1][3] as u32 + s[2][3] as u32 + s[3][3] as u32 + 2) / 4) as u8;
+                        px[3] = ((s[0][3] as u32
+                            + s[1][3] as u32
+                            + s[2][3] as u32
+                            + s[3][3] as u32
+                            + 2)
+                            / 4) as u8;
                     }
                     MipFilter::Normal => {
                         // Average the decoded vectors, then renormalize. Z is rebuilt
@@ -666,7 +789,12 @@ impl Image {
                         px[0] = ((v[0] / len + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8;
                         px[1] = ((v[1] / len + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8;
                         px[2] = ((v[2] / len + 1.0) * 127.5).round().clamp(0.0, 255.0) as u8;
-                        px[3] = ((s[0][3] as u32 + s[1][3] as u32 + s[2][3] as u32 + s[3][3] as u32 + 2) / 4) as u8;
+                        px[3] = ((s[0][3] as u32
+                            + s[1][3] as u32
+                            + s[2][3] as u32
+                            + s[3][3] as u32
+                            + 2)
+                            / 4) as u8;
                     }
                 }
                 out.set(x, y, px);
@@ -689,13 +817,21 @@ pub enum MipFilter {
 
 /// sRGB transfer function, encoded to linear. Input and output in 0..1.
 pub fn srgb_to_linear(c: f32) -> f32 {
-    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
 }
 
 /// sRGB transfer function, linear to encoded. Input and output in 0..1.
 pub fn linear_to_srgb(c: f32) -> f32 {
     let c = c.clamp(0.0, 1.0);
-    if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
 }
 
 /// A parsed DDS file: header description plus the raw pixel payload.
@@ -758,7 +894,11 @@ impl Dds {
     pub fn encode(image: &Image, format: Format, filter: MipFilter, mips: bool) -> Result<Vec<u8>> {
         let mut levels = vec![image.clone()];
         if mips {
-            while levels.last().map(|l| l.width > 1 || l.height > 1).unwrap_or(false) {
+            while levels
+                .last()
+                .map(|l| l.width > 1 || l.height > 1)
+                .unwrap_or(false)
+            {
                 let next = levels.last().unwrap().downsample(filter);
                 levels.push(next);
             }
@@ -778,7 +918,9 @@ fn decode_level(format: Format, w: u32, h: u32, src: &[u8]) -> Result<Image> {
     if let Some(bb) = format.block_bytes() {
         let (bw, bh) = (wu.div_ceil(4), hu.div_ceil(4));
         if src.len() < bw * bh * bb {
-            return Err(Error::invalid("block data shorter than the mip level needs"));
+            return Err(Error::invalid(
+                "block data shorter than the mip level needs",
+            ));
         }
         for by in 0..bh {
             for bx in 0..bw {
@@ -793,7 +935,11 @@ fn decode_level(format: Format, w: u32, h: u32, src: &[u8]) -> Result<Image> {
                         let mut r = [0u8; 16];
                         bcdec_rs::bc4(block, &mut r, 4, format == Format::Bc4Snorm);
                         for i in 0..16 {
-                            let v = if format == Format::Bc4Snorm { snorm_to_unorm(r[i]) } else { r[i] };
+                            let v = if format == Format::Bc4Snorm {
+                                snorm_to_unorm(r[i])
+                            } else {
+                                r[i]
+                            };
                             px[i * 4..i * 4 + 4].copy_from_slice(&[v, v, v, 255]);
                         }
                     }
@@ -810,7 +956,10 @@ fn decode_level(format: Format, w: u32, h: u32, src: &[u8]) -> Result<Image> {
                         }
                     }
                     _ => {
-                        return Err(Error::unsupported(format!("decoding {} to RGBA8", format.name())));
+                        return Err(Error::unsupported(format!(
+                            "decoding {} to RGBA8",
+                            format.name()
+                        )));
                     }
                 }
                 for y in 0..4 {
@@ -832,7 +981,9 @@ fn decode_level(format: Format, w: u32, h: u32, src: &[u8]) -> Result<Image> {
         }
     } else if let Some(pb) = format.pixel_bytes() {
         if src.len() < wu * hu * pb {
-            return Err(Error::invalid("pixel data shorter than the mip level needs"));
+            return Err(Error::invalid(
+                "pixel data shorter than the mip level needs",
+            ));
         }
         for (i, p) in src.chunks_exact(pb).take(wu * hu).enumerate() {
             let rgba = match format {
@@ -848,9 +999,16 @@ fn decode_level(format: Format, w: u32, h: u32, src: &[u8]) -> Result<Image> {
             out[i * 4..i * 4 + 4].copy_from_slice(&rgba);
         }
     } else {
-        return Err(Error::unsupported(format!("decoding {} to RGBA8", format.name())));
+        return Err(Error::unsupported(format!(
+            "decoding {} to RGBA8",
+            format.name()
+        )));
     }
-    Ok(Image { width: w, height: h, data: out })
+    Ok(Image {
+        width: w,
+        height: h,
+        data: out,
+    })
 }
 
 /// bcdec returns signed channels as the raw two's-complement byte. Map -127..127
@@ -879,9 +1037,10 @@ fn encode_level(format: Format, img: &Image) -> Result<Vec<u8>> {
         Format::Bc4 => tex(texpresso::Format::Bc4),
         Format::Bc5 => tex(texpresso::Format::Bc5),
         Format::Rgba8 | Format::Rgba8Srgb => img.data.clone(),
-        Format::Bgra8 | Format::Bgra8Srgb | Format::Bgrx8 => {
-            img.pixels().flat_map(|p| [p[2], p[1], p[0], p[3]]).collect()
-        }
+        Format::Bgra8 | Format::Bgra8Srgb | Format::Bgrx8 => img
+            .pixels()
+            .flat_map(|p| [p[2], p[1], p[0], p[3]])
+            .collect(),
         Format::Bgr8 => img.pixels().flat_map(|p| [p[2], p[1], p[0]]).collect(),
         Format::Rg8 => img.pixels().flat_map(|p| [p[0], p[1]]).collect(),
         Format::R8 => img.pixels().map(|p| p[0]).collect(),
@@ -901,7 +1060,12 @@ mod tests {
 
     fn gradient(w: u32, h: u32) -> Image {
         Image::from_fn(w, h, |x, y| {
-            [(x * 255 / w.max(2).saturating_sub(1)) as u8, (y * 255 / h.max(2).saturating_sub(1)) as u8, 128, 255]
+            [
+                (x * 255 / w.max(2).saturating_sub(1)) as u8,
+                (y * 255 / h.max(2).saturating_sub(1)) as u8,
+                128,
+                255,
+            ]
         })
     }
 

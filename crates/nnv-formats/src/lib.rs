@@ -12,13 +12,16 @@
 pub mod ba2;
 pub mod bgsm;
 pub mod bsa;
+pub mod collision;
 pub mod dds;
 pub mod error;
 pub mod esp;
 #[doc(hidden)]
 pub mod fixtures;
+pub mod geometry;
 pub mod nif;
 pub mod paths;
+pub mod plugin_write;
 pub mod reader;
 pub mod shader;
 pub mod source;

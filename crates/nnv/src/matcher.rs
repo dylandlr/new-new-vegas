@@ -23,8 +23,13 @@ pub struct GapGroup {
     /// Short name.
     pub group: String,
     /// Tokens that put an asset in this group. Exact token match; keys of six
-    /// letters or more also match inside longer lowercase tokens.
+    /// letters or more also match inside longer lowercase tokens
+    /// (`ncrrangerarmor`), once the words in `not_inside` are taken out.
     pub keywords: Vec<String>,
+    /// More ordinary words that contain a keyword and must not count as it
+    /// inside a longer token (`stranger`, `victory` and a few more are built in).
+    #[serde(default)]
+    pub not_inside: Vec<String>,
     /// Fan-made sources to check, best first.
     pub mods: Vec<FanMod>,
 }
@@ -45,6 +50,7 @@ pub fn default_gaps() -> Vec<GapGroup> {
     let g = |group: &str, keywords: &[&str], mods: &[(u32, &str, &str)]| GapGroup {
         group: group.into(),
         keywords: keywords.iter().map(|s| s.to_string()).collect(),
+        not_inside: Vec::new(),
         mods: mods
             .iter()
             .map(|(id, n, note)| FanMod {
@@ -122,17 +128,43 @@ pub fn default_gaps() -> Vec<GapGroup> {
     ]
 }
 
-fn token_matches(token: &str, key: &str) -> bool {
-    token == key || (key.len() >= 6 && token.contains(key))
+/// Common words that hold a built-in keyword of six letters or more.
+const ORDINARY_WORDS: &[&str] = &[
+    "strangers",
+    "stranger",
+    "arranger",
+    "victorious",
+    "victories",
+    "victory",
+];
+
+fn token_matches(token: &str, key: &str, not_inside: &[String]) -> bool {
+    if token == key {
+        return true;
+    }
+    if key.len() < 6 || !token.contains(key) {
+        return false;
+    }
+    let mut rest = token.to_lowercase();
+    for w in ORDINARY_WORDS
+        .iter()
+        .map(|w| w.to_string())
+        .chain(not_inside.iter().map(|w| w.to_lowercase()))
+    {
+        rest = rest.replace(&w, " ");
+    }
+    rest.contains(&key.to_lowercase())
 }
 
 /// Which gap groups a token list falls into.
 pub fn gap_groups<'a>(tokens: &[String], gaps: &'a [GapGroup]) -> Vec<&'a GapGroup> {
     gaps.iter()
         .filter(|g| {
-            tokens
-                .iter()
-                .any(|t| g.keywords.iter().any(|k| token_matches(t, k)))
+            tokens.iter().any(|t| {
+                g.keywords
+                    .iter()
+                    .any(|k| token_matches(t, k, &g.not_inside))
+            })
         })
         .collect()
 }
@@ -440,6 +472,8 @@ pub struct MatchRow {
     pub decision: Decision,
     /// Why.
     pub reason: String,
+    /// The candidate the decision picked, if any.
+    pub chosen: Option<Candidate>,
     /// Candidates per source label, best first.
     pub candidates: BTreeMap<String, Vec<Candidate>>,
     /// Fan-made mods to check, from the gap registry.
@@ -531,7 +565,7 @@ pub fn run(
                 cands.truncate(opts.top_k);
                 candidates.insert(index.label.clone(), cands);
             }
-            let (decision, reason) = decide(&candidates, indexes, !gap.is_empty(), opts);
+            let (decision, reason, chosen) = decide(&candidates, indexes, !gap.is_empty(), opts);
             let decision = match decision {
                 Decision::Upscale if !gap.is_empty() => Decision::FindFanmade,
                 d => d,
@@ -555,6 +589,7 @@ pub fn run(
                 gaps: gap.iter().map(|g| g.group.clone()).collect(),
                 decision,
                 reason,
+                chosen,
                 candidates,
                 fan_mods: gap.iter().flat_map(|g| g.mods.clone()).collect(),
             }
@@ -573,7 +608,7 @@ fn decide(
     indexes: &[(&Index, &DataSource)],
     is_gap: bool,
     opts: &MatchOptions,
-) -> (Decision, String) {
+) -> (Decision, String, Option<Candidate>) {
     for (index, _) in indexes {
         let label = index.label.as_str();
         let threshold = if is_gap && !label.starts_with("fanmade") {
@@ -599,12 +634,14 @@ fn decide(
                     "{} scored {:.2} (threshold {:.2})",
                     best.path, best.score, threshold
                 ),
+                Some(best.clone()),
             );
         }
     }
     (
         Decision::Upscale,
         format!("no candidate reached {:.2}", opts.accept),
+        None,
     )
 }
 
@@ -630,17 +667,9 @@ pub fn write_csv(rows: &[MatchRow], out: &mut impl std::io::Write) -> anyhow::Re
     ])?;
     for r in rows {
         let best = |label: &str| r.candidates.get(label).and_then(|c| c.first());
-        let chosen = match r.decision {
-            Decision::Fo4 => best("fo4"),
-            Decision::Fo76 => best("fo76"),
-            Decision::Fanmade => r
-                .candidates
-                .iter()
-                .filter(|(k, _)| k.starts_with("fanmade"))
-                .filter_map(|(_, v)| v.first())
-                .max_by(|a, b| a.score.total_cmp(&b.score)),
-            _ => None,
-        };
+        // The candidate the decision was made on, not the best score overall:
+        // an earlier fan-made source wins over a higher-scoring later one.
+        let chosen = r.chosen.as_ref();
         let fo4 = best("fo4");
         let fo76 = best("fo76");
         w.write_record([
@@ -793,5 +822,79 @@ mod tests {
             &MatchOptions::default(),
         );
         assert_eq!(rows[0].decision, Decision::Fanmade, "{}", rows[0].reason);
+    }
+
+    #[test]
+    fn ordinary_words_do_not_put_an_asset_in_a_gap() {
+        let gaps = default_gaps();
+        let groups = |t: &str| -> Vec<String> {
+            gap_groups(&[t.to_string()], &gaps)
+                .iter()
+                .map(|g| g.group.clone())
+                .collect()
+        };
+        assert!(groups("stranger").is_empty());
+        assert!(groups("strangersign").is_empty());
+        assert!(groups("victorybox").is_empty());
+        assert_eq!(groups("ncrrangerarmor"), vec!["ncr_ranger"]);
+        assert_eq!(groups("strangerranger"), vec!["ncr_ranger"]);
+        assert_eq!(groups("victor"), vec!["securitron"]);
+        assert_eq!(groups("victorhead"), vec!["securitron"]);
+    }
+
+    #[test]
+    fn the_csv_names_the_candidate_the_decision_used() {
+        // The first fan-made source passes the threshold; a later one scores
+        // higher. Priority order wins, and the CSV must say the same.
+        let (a, _da) = src_with("fanmade:1", &["meshes/a.nif"]);
+        let (b, _db) = src_with("fanmade:2", &["meshes/b.nif"]);
+        let aliases = default_aliases();
+        let (ia, ib) = (
+            Index::build(&a, &[], &aliases),
+            Index::build(&b, &[], &aliases),
+        );
+        let cand = |source: &str, path: &str, score: f32| Candidate {
+            source: source.into(),
+            path: path.into(),
+            score,
+            name_score: score,
+            size_ratio: None,
+            editor_ids: vec![],
+        };
+        let candidates = BTreeMap::from([
+            (
+                "fanmade:1".to_string(),
+                vec![cand("fanmade:1", "meshes/a.nif", 0.6)],
+            ),
+            (
+                "fanmade:2".to_string(),
+                vec![cand("fanmade:2", "meshes/b.nif", 0.9)],
+            ),
+        ]);
+        let (decision, reason, chosen) = decide(
+            &candidates,
+            &[(&ia, &a), (&ib, &b)],
+            true,
+            &MatchOptions::default(),
+        );
+        assert_eq!(decision, Decision::Fanmade);
+        assert!(reason.starts_with("meshes/a.nif"), "{reason}");
+        let row = MatchRow {
+            path: "meshes/x.nif".into(),
+            category: "other",
+            placements: 0,
+            editor_ids: vec![],
+            gaps: vec![],
+            decision,
+            reason,
+            chosen,
+            candidates,
+            fan_mods: vec![],
+        };
+        let mut out = Vec::new();
+        write_csv(&[row], &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let line = text.lines().nth(1).unwrap();
+        assert!(line.contains(",fanmade:1,meshes/a.nif,0.600,"), "{line}");
     }
 }

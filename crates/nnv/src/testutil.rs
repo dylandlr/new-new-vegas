@@ -97,4 +97,35 @@ pub mod nnv_formats_test {
         }
         out
     }
+
+    /// Like [`plugin_placing`], inside one cell whose precombined meshes
+    /// hold the first `combined` references.
+    pub fn plugin_placing_precombined(model: &str, count: usize, combined: usize) -> Vec<u8> {
+        let mut out = record(b"TES4", 0, &{
+            let mut h = Writer::new();
+            field(&mut h, b"HEDR", &[0u8; 12]);
+            h.into_inner()
+        });
+        let mut s = Writer::new();
+        field(&mut s, b"EDID", b"NVBarrel\0");
+        let mut m = model.as_bytes().to_vec();
+        m.push(0);
+        field(&mut s, b"MODL", &m);
+        out.extend(record(b"STAT", 0x800, &s.into_inner()));
+        let mut xcri = Writer::new();
+        // The reference count counts both members of each pair.
+        xcri.u32(1).u32(2 * combined as u32).u32(0x1234);
+        for i in 0..combined {
+            xcri.u32(0x900 + i as u32).u32(0x1234);
+        }
+        let mut c = Writer::new();
+        field(&mut c, b"XCRI", &xcri.into_inner());
+        out.extend(record(b"CELL", 0x700, &c.into_inner()));
+        for i in 0..count {
+            let mut r = Writer::new();
+            field(&mut r, b"NAME", &0x800u32.to_le_bytes());
+            out.extend(record(b"REFR", 0x900 + i as u32, &r.into_inner()));
+        }
+        out
+    }
 }

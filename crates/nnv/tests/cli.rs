@@ -321,6 +321,192 @@ fn whole_pipeline_on_synthetic_data() {
         Dds::parse(&std::fs::read(up.join("textures/fallout34/clutter/barrel01_d.dds")).unwrap())
             .unwrap();
     assert_eq!((t.info.width, t.info.format), (256, Format::Bc1));
+    // Running it again starts from the mod folder's copy and does not
+    // upscale twice.
+    nnv(&[
+        &"upscale",
+        &"--data",
+        &fo34,
+        &"--list",
+        &inv.join("inventory.csv"),
+        &"--out",
+        &up,
+        &"--report",
+        &dir.join("up2.csv"),
+    ]);
+    let again = std::fs::read_to_string(dir.join("up2.csv")).unwrap();
+    assert!(
+        again.contains("already upscaled in the mod folder"),
+        "{again}"
+    );
+    let t =
+        Dds::parse(&std::fs::read(up.join("textures/fallout34/clutter/barrel01_d.dds")).unwrap())
+            .unwrap();
+    assert_eq!(t.info.width, 256);
+
+    // --- Polygon increase on a FO4-format barrel; an FNV-era mesh is
+    // reported, not touched. (Own folder, so the match below sees one mesh.)
+    let fo34b = dir.join("fo34-sub");
+    put(
+        &fo34b,
+        "meshes/fallout34/clutter/barrel02.nif",
+        &fixtures::fo4_cylinder(12),
+    );
+    put(
+        &fo34b,
+        "meshes/fallout34/clutter/metalbarrel01.nif",
+        &fixtures::fnv_mesh(),
+    );
+    let sub_list = dir.join("subdivide.txt");
+    std::fs::write(
+        &sub_list,
+        "fallout34\\clutter\\barrel02.nif\nmeshes\\fallout34\\clutter\\metalbarrel01.nif\n",
+    )
+    .unwrap();
+    let sub = dir.join("subdivided");
+    let sub_report = dir.join("subdivide.csv");
+    nnv(&[
+        &"subdivide",
+        &"--data",
+        &fo34b,
+        &"--list",
+        &sub_list,
+        &"--out",
+        &sub,
+        &"--report",
+        &sub_report,
+    ]);
+    let n = nnv_formats::nif::Nif::parse(
+        &std::fs::read(sub.join("meshes/fallout34/clutter/barrel02.nif")).unwrap(),
+    )
+    .unwrap();
+    let s = nnv_formats::geometry::parse(&n, 1).unwrap();
+    assert_eq!(s.triangles.len(), 48 * 4);
+    let report = std::fs::read_to_string(&sub_report).unwrap();
+    assert!(report.contains(",subdivided"), "{report}");
+    assert!(report.contains("not a Fallout 4 mesh"), "{report}");
+    assert!(
+        !sub.join("meshes/fallout34/clutter/metalbarrel01.nif")
+            .exists()
+    );
+    // A second run reads the mod folder's copy and leaves it alone.
+    nnv(&[
+        &"subdivide",
+        &"--data",
+        &fo34b,
+        &"--list",
+        &sub_list,
+        &"--out",
+        &sub,
+        &"--report",
+        &sub_report,
+    ]);
+    let report = std::fs::read_to_string(&sub_report).unwrap();
+    assert!(
+        report.contains("already subdivided in the mod folder"),
+        "{report}"
+    );
+    let n = nnv_formats::nif::Nif::parse(
+        &std::fs::read(sub.join("meshes/fallout34/clutter/barrel02.nif")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        nnv_formats::geometry::parse(&n, 1).unwrap().triangles.len(),
+        48 * 4
+    );
+
+    // --- Tangent repair, on the same mod folder: it starts from the
+    // subdivided copy (the fixture stores zero bitangents) and keeps it.
+    let tan_report = dir.join("tangents.csv");
+    nnv(&[
+        &"tangents",
+        &"--data",
+        &fo34b,
+        &"--out",
+        &sub,
+        &"--report",
+        &tan_report,
+    ]);
+    let report = std::fs::read_to_string(&tan_report).unwrap();
+    assert!(report.contains(",fixed"), "{report}");
+    assert!(report.contains("not a Fallout 4 mesh"), "{report}");
+    let bytes = std::fs::read(sub.join("meshes/fallout34/clutter/barrel02.nif")).unwrap();
+    let n = nnv_formats::nif::Nif::parse(&bytes).unwrap();
+    let s = nnv_formats::geometry::parse(&n, 1).unwrap();
+    assert_eq!(s.triangles.len(), 48 * 4);
+    for v in &s.vertices {
+        let b = [s.bitangent_x(v), v.bitangent_y, v.bitangent_z];
+        assert!(
+            b.iter().map(|c| c * c).sum::<f32>() > 0.5,
+            "bitangent {b:?}"
+        );
+    }
+    nnv(&[
+        &"tangents",
+        &"--data",
+        &fo34b,
+        &"--out",
+        &sub,
+        &"--report",
+        &tan_report,
+    ]);
+    let report = std::fs::read_to_string(&tan_report).unwrap();
+    assert!(
+        report.contains(",ok") && !report.contains(",fixed"),
+        "{report}"
+    );
+    assert_eq!(
+        std::fs::read(sub.join("meshes/fallout34/clutter/barrel02.nif")).unwrap(),
+        bytes
+    );
+
+    // --- Test cell: the changed barrel next to Fallout 34's original. A
+    // FO4 replacement for an FNV-format mesh is shown alone: Fallout 4
+    // cannot show the original.
+    put(
+        &sub,
+        "meshes/fallout34/clutter/metalbarrel01.nif",
+        &fixtures::fo4_cylinder(8),
+    );
+    let cell = dir.join("testcell");
+    nnv(&[
+        &"testcell",
+        &"--data",
+        &fo34b,
+        &"--mod",
+        &sub,
+        &"--out",
+        &cell,
+    ]);
+    let esp = std::fs::read(cell.join("NNVTestCell.esp")).unwrap();
+    let p = nnv_formats::esp::Plugin::parse("NNVTestCell.esp", &esp).unwrap();
+    assert_eq!(p.record_counts.get("REFR"), Some(&3));
+    let uses = nnv_formats::esp::model_placements(&[p]);
+    assert!(
+        uses.contains_key("meshes/fallout34/clutter/barrel02.nif"),
+        "{uses:?}"
+    );
+    assert!(uses.contains_key("meshes/nnvtest/original/fallout34/clutter/barrel02.nif"));
+    assert_eq!(
+        std::fs::read(cell.join("meshes/nnvtest/original/fallout34/clutter/barrel02.nif")).unwrap(),
+        fixtures::fo4_cylinder(12)
+    );
+    let index = std::fs::read_to_string(cell.join("nnvtest-index.csv")).unwrap();
+    assert!(
+        index.contains("meshes/fallout34/clutter/barrel02.nif"),
+        "{index}"
+    );
+    // Subdividing kept the flat bottom where it was.
+    assert!(index.contains(",0.0,"), "{index}");
+    assert!(
+        index.contains("original is not a Fallout 4 mesh"),
+        "{index}"
+    );
+    assert!(
+        !cell
+            .join("meshes/nnvtest/original/fallout34/clutter/metalbarrel01.nif")
+            .exists()
+    );
 
     // --- Match it against FO4.
     let m = dir.join("match");
@@ -337,6 +523,27 @@ fn whole_pipeline_on_synthetic_data() {
             .lines()
             .count(),
         1
+    );
+
+    // --- A language model's review answer overrules the proposal.
+    let answers = dir.join("answers.jsonl");
+    std::fs::write(
+        &answers,
+        r#"{"asset":"meshes/fallout34/clutter/metalbarrel01.nif","answer":"none","why":"test"}"#,
+    )
+    .unwrap();
+    nnv(&[
+        &"review",
+        &"--matches",
+        &m.join("matches.csv"),
+        &"--answers",
+        &answers,
+    ]);
+    let reviewed = std::fs::read_to_string(m.join("matches-reviewed.csv")).unwrap();
+    let row = reviewed.lines().nth(1).unwrap();
+    assert!(
+        row.contains(",upscale,") && row.ends_with(",changed"),
+        "{reviewed}"
     );
 
     // --- Extract by list from archives.

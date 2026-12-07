@@ -98,6 +98,42 @@ pub enum Format {
 }
 
 impl Format {
+    /// True for the sRGB variants: the GPU converts their colours to linear
+    /// when sampling, so writing one as its plain variant changes how
+    /// bright it looks in game.
+    pub fn is_srgb(self) -> bool {
+        matches!(
+            self,
+            Format::Bc1Srgb
+                | Format::Bc2Srgb
+                | Format::Bc3Srgb
+                | Format::Bc7Srgb
+                | Format::Rgba8Srgb
+                | Format::Bgra8Srgb
+        )
+    }
+
+    /// The sRGB (`on`) or plain variant of this format; formats without an
+    /// sRGB variant come back unchanged.
+    pub fn with_srgb(self, on: bool) -> Format {
+        use Format::*;
+        match (self, on) {
+            (Bc1 | Bc1Srgb, true) => Bc1Srgb,
+            (Bc1 | Bc1Srgb, false) => Bc1,
+            (Bc2 | Bc2Srgb, true) => Bc2Srgb,
+            (Bc2 | Bc2Srgb, false) => Bc2,
+            (Bc3 | Bc3Srgb, true) => Bc3Srgb,
+            (Bc3 | Bc3Srgb, false) => Bc3,
+            (Bc7 | Bc7Srgb, true) => Bc7Srgb,
+            (Bc7 | Bc7Srgb, false) => Bc7,
+            (Rgba8 | Rgba8Srgb, true) => Rgba8Srgb,
+            (Rgba8 | Rgba8Srgb, false) => Rgba8,
+            (Bgra8 | Bgra8Srgb, true) => Bgra8Srgb,
+            (Bgra8 | Bgra8Srgb, false) => Bgra8,
+            (f, _) => f,
+        }
+    }
+
     /// Map a `DXGI_FORMAT` number to a variant.
     pub fn from_dxgi(v: u32) -> Format {
         match v {

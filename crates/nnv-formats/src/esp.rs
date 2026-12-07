@@ -19,7 +19,7 @@ use crate::error::{Error, Result};
 use crate::paths;
 use crate::reader::{Reader, lossy_trim};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 
 const FLAG_MASTER: u32 = 0x1;
@@ -72,6 +72,15 @@ pub struct Plugin {
     pub collections: HashMap<FormKey, Vec<(FormKey, u32)>>,
     /// Record count per type, for a quick census.
     pub record_counts: BTreeMap<String, u32>,
+    /// Placed references per base object that are part of their cell's
+    /// precombined meshes (listed in the cell's `XCRI`). Only cells and
+    /// references in this same plugin are matched.
+    pub precombined: HashMap<FormKey, u32>,
+    /// Cells with a non-empty precombined reference list.
+    pub combined_cells: u32,
+    /// Cells that could not be read (bad compressed data, field sizes or
+    /// precombined reference list); they count as cells without precombines.
+    pub bad_xcri: u32,
 }
 
 impl Plugin {
@@ -108,7 +117,13 @@ impl Plugin {
             placements: HashMap::new(),
             collections: HashMap::new(),
             record_counts: BTreeMap::new(),
+            precombined: HashMap::new(),
+            combined_cells: 0,
+            bad_xcri: 0,
         };
+        // References of the most recent CELL that are inside its precombined
+        // meshes; a cell's references follow it in its children group.
+        let mut combined: HashSet<u32> = HashSet::new();
         let mut r = Reader::new(bytes);
         let mut first = true;
         while r.remaining() > 0 {
@@ -149,6 +164,38 @@ impl Plugin {
                 continue;
             }
             *p.record_counts.entry(ty.clone()).or_insert(0) += 1;
+            if ty == "CELL" {
+                combined.clear();
+                if flags & FLAG_DELETED == 0 {
+                    // Cells were skipped before precombines were read; a cell
+                    // we cannot read must not cost the whole plugin: count it
+                    // and treat it as plain.
+                    let read = || -> Result<HashSet<u32>> {
+                        let unpacked;
+                        let data = if flags & FLAG_COMPRESSED != 0 {
+                            unpacked = decompress(data)?;
+                            &unpacked[..]
+                        } else {
+                            data
+                        };
+                        let mut refs = HashSet::new();
+                        for (fty, fdata) in fields(data)? {
+                            if fty == *b"XCRI" {
+                                refs = combined_refs(fdata)?;
+                            }
+                        }
+                        Ok(refs)
+                    };
+                    match read() {
+                        Ok(c) => combined = c,
+                        Err(_) => p.bad_xcri += 1,
+                    }
+                    if !combined.is_empty() {
+                        p.combined_cells += 1;
+                    }
+                }
+                continue;
+            }
             if flags & FLAG_DELETED != 0 {
                 continue;
             }
@@ -182,6 +229,9 @@ impl Plugin {
                         if fty == *b"NAME" && fdata.len() >= 4 {
                             let base = u32::from_le_bytes([fdata[0], fdata[1], fdata[2], fdata[3]]);
                             *p.placements.entry(p.resolve(base)).or_insert(0) += 1;
+                            if combined.contains(&form) {
+                                *p.precombined.entry(p.resolve(base)).or_insert(0) += 1;
+                            }
                             break;
                         }
                     }
@@ -250,6 +300,29 @@ impl Plugin {
     }
 }
 
+/// Reference form ids of a cell's `XCRI` (Combined Reference Index), per
+/// xEdit's FO4 definitions: u32 mesh count, u32 reference count, the mesh
+/// ids, then (reference form id, combined mesh id) pairs. The reference
+/// count counts both members of each pair (xEdit's
+/// `wbCELLCombinedRefsCounter` halves it); read as a pair count, every
+/// cell of the real Fallout4.esm ran past its field.
+fn combined_refs(d: &[u8]) -> Result<HashSet<u32>> {
+    let mut r = Reader::new(d);
+    let meshes = r.u32()? as usize;
+    let refs = r.u32()? as usize / 2;
+    r.skip(
+        meshes
+            .checked_mul(4)
+            .ok_or_else(|| Error::invalid("mesh count overflow"))?,
+    )?;
+    let mut out = HashSet::with_capacity(refs.min(1 << 16));
+    for _ in 0..refs {
+        out.insert(r.u32()?);
+        r.u32()?;
+    }
+    Ok(out)
+}
+
 fn decompress(data: &[u8]) -> std::io::Result<Vec<u8>> {
     if data.len() < 4 {
         return Err(std::io::Error::new(
@@ -315,10 +388,31 @@ pub fn model_placements(load_order: &[Plugin]) -> BTreeMap<String, ModelUse> {
     for (k, n) in extra {
         *placed.entry(k).or_insert(0) += n;
     }
+    let mut combined: HashMap<FormKey, u64> = HashMap::new();
+    for p in load_order {
+        for (k, n) in &p.precombined {
+            *combined.entry(k.clone()).or_insert(0) += *n as u64;
+        }
+    }
+    let mut extra: HashMap<FormKey, u64> = HashMap::new();
+    for p in load_order {
+        for (scol, parts) in &p.collections {
+            let n = combined.get(scol).copied().unwrap_or(0);
+            for (part, copies) in parts {
+                if n > 0 {
+                    *extra.entry(part.clone()).or_insert(0) += n * *copies as u64;
+                }
+            }
+        }
+    }
+    for (k, n) in extra {
+        *combined.entry(k).or_insert(0) += n;
+    }
     let mut out: BTreeMap<String, ModelUse> = BTreeMap::new();
     for (k, o) in &defs {
         let u = out.entry(o.model.clone()).or_default();
         u.placements += placed.get(k).copied().unwrap_or(0);
+        u.precombined += combined.get(k).copied().unwrap_or(0);
         if u.editor_ids.len() < 8 && !o.editor_id.is_empty() {
             u.editor_ids.push(o.editor_id.clone());
         }
@@ -336,6 +430,8 @@ pub fn model_placements(load_order: &[Plugin]) -> BTreeMap<String, ModelUse> {
 pub struct ModelUse {
     /// World placements, including static-collection parts.
     pub placements: u64,
+    /// Of those, placements inside precombined meshes (see [`Plugin::precombined`]).
+    pub precombined: u64,
     /// Up to eight editor IDs of records using this model.
     pub editor_ids: Vec<String>,
     /// Record types using this model.
@@ -487,6 +583,83 @@ pub(crate) mod tests {
             vec!["NVBarrel01"]
         );
         assert_eq!(uses["meshes/scol/nvbarrelpile.nif"].placements, 2);
+    }
+
+    #[test]
+    fn counts_references_inside_precombined_meshes() {
+        let mut hdr = Writer::new();
+        field(&mut hdr, b"HEDR", &[0u8; 12]);
+        let mut out = record(b"TES4", 0, 0, &hdr.into_inner());
+        let mut stat = Writer::new();
+        field(&mut stat, b"EDID", &zstr("NVBarrel01"));
+        field(&mut stat, b"MODL", &zstr("Clutter\\Barrel01.nif"));
+        out.extend(group(
+            b"STAT",
+            &record(b"STAT", 0, 0x800, &stat.into_inner()),
+        ));
+        let refr = |form: u32| {
+            let mut w = Writer::new();
+            field(&mut w, b"NAME", &0x800u32.to_le_bytes());
+            record(b"REFR", 0, form, &w.into_inner())
+        };
+        // Cell 1 combines refs 0x901 and 0x902 into one mesh; 0x903 is loose.
+        let mut xcri = Writer::new();
+        // Reference count 4: two pairs, each member counted.
+        xcri.u32(1).u32(4).u32(0xABCD);
+        xcri.u32(0x901).u32(0xABCD).u32(0x902).u32(0xABCD);
+        let mut cell = Writer::new();
+        field(&mut cell, b"EDID", &zstr("NVCell"));
+        field(&mut cell, b"XCRI", &xcri.into_inner());
+        let mut cells = record(b"CELL", 0, 0x700, &cell.into_inner());
+        cells.extend(group(
+            b"\0\x07\0\0",
+            &[refr(0x901), refr(0x902), refr(0x903)].concat(),
+        ));
+        // Cell 2 has no precombines: its ref 0x901-alike form is not counted.
+        cells.extend(record(b"CELL", 0, 0x701, &[]));
+        cells.extend(group(b"\x01\x07\0\0", &refr(0x904)));
+        out.extend(group(b"CELL", &cells));
+        let p = Plugin::parse("Test.esm", &out).unwrap();
+        let k = FormKey {
+            plugin: "test.esm".into(),
+            id: 0x800,
+        };
+        assert_eq!(p.placements[&k], 4);
+        assert_eq!(p.precombined[&k], 2);
+        assert_eq!(p.combined_cells, 1);
+        assert_eq!(p.bad_xcri, 0);
+        let uses = model_placements(&[p]);
+        let u = &uses["meshes/clutter/barrel01.nif"];
+        assert_eq!((u.placements, u.precombined), (4, 2));
+    }
+
+    #[test]
+    fn unreadable_precombined_list_does_not_fail_the_plugin() {
+        let mut hdr = Writer::new();
+        field(&mut hdr, b"HEDR", &[0u8; 12]);
+        let mut out = record(b"TES4", 0, 0, &hdr.into_inner());
+        let mut cell = Writer::new();
+        // Claims 5 references but holds none.
+        field(&mut cell, b"XCRI", &[0, 0, 0, 0, 5, 0, 0, 0]);
+        out.extend(group(
+            b"CELL",
+            &record(b"CELL", 0, 0x700, &cell.into_inner()),
+        ));
+        let p = Plugin::parse("Test.esm", &out).unwrap();
+        assert_eq!((p.bad_xcri, p.combined_cells), (1, 0));
+
+        // Neither does a damaged compressed cell or one whose field runs
+        // past the record.
+        let mut out = record(b"TES4", 0, 0, &{
+            let mut hdr = Writer::new();
+            field(&mut hdr, b"HEDR", &[0u8; 12]);
+            hdr.into_inner()
+        });
+        let mut cells = record(b"CELL", 0x0004_0000, 0x701, &[16, 0, 0, 0, 1, 2, 3, 4]);
+        cells.extend(record(b"CELL", 0, 0x702, b"XCRI\xff\x00"));
+        out.extend(group(b"CELL", &cells));
+        let p = Plugin::parse("Test.esm", &out).unwrap();
+        assert_eq!((p.bad_xcri, p.combined_cells), (2, 0));
     }
 
     #[test]

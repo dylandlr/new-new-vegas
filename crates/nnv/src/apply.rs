@@ -16,7 +16,7 @@
 use crate::vfs::DataSource;
 use anyhow::{Context, Result, bail};
 use nnv_formats::bgsm::Material;
-use nnv_formats::{nif, paths};
+use nnv_formats::{collision, nif, paths};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -94,9 +94,49 @@ pub struct Sources<'a> {
 }
 
 fn write(out: &Path, canonical: &str, bytes: &[u8]) -> Result<()> {
-    let p = out.join(canonical);
-    std::fs::create_dir_all(p.parent().context("path has no folder")?)?;
-    std::fs::write(&p, bytes).with_context(|| p.display().to_string())
+    crate::vfs::write_atomic(out, canonical, bytes)
+}
+
+/// A collision error as a reason, without the "invalid data:" prefix.
+fn reason(e: &nnv_formats::Error) -> String {
+    match e {
+        nnv_formats::Error::Invalid(m) => m.clone(),
+        e => e.to_string(),
+    }
+}
+
+/// Whether the game will find `path` without the mod: in Fallout 4's or
+/// Fallout 34's data.
+fn in_game(src: &Sources, path: &str) -> bool {
+    src.fo4.is_some_and(|f| f.contains(path)) || src.fo34.is_some_and(|f| f.contains(path))
+}
+
+/// How far apart the centres of two meshes' bounds are, as a fraction of
+/// the larger one's size.
+/// How two meshes' placed bounds compare: (size ratio b/a, distance between
+/// the centres as a fraction of the larger size).
+fn fit(a: [f32; 6], b: [f32; 6]) -> Option<(f32, f32)> {
+    let edge = |x: [f32; 6]| (0..3).map(|k| x[k + 3] - x[k]).fold(0f32, f32::max);
+    let (ea, eb) = (edge(a), edge(b));
+    if ea <= 0.0 || eb <= 0.0 {
+        return None;
+    }
+    Some((eb / ea, offset(a, b)?))
+}
+
+fn offset(a: [f32; 6], b: [f32; 6]) -> Option<f32> {
+    let size = (0..3)
+        .map(|k| (a[k + 3] - a[k]).max(b[k + 3] - b[k]))
+        .fold(0f32, f32::max);
+    if size <= 0.0 {
+        return None;
+    }
+    let d = (0..3)
+        .map(|k| ((a[k] + a[k + 3]) - (b[k] + b[k + 3])) / 2.0)
+        .map(|x| x * x)
+        .sum::<f32>()
+        .sqrt();
+    Some(d / size)
 }
 
 /// Apply every row. `include_skinned` allows skinned meshes through.
@@ -177,12 +217,11 @@ fn apply_one(
         );
         return Ok(());
     }
-    if let Some(fo34) = src.fo34
-        && let Some(old) = fo34
-            .read(&d.path)
-            .ok()
-            .and_then(|b| nif::Nif::parse(&b).ok())
-            .and_then(|n| n.summary().size())
+    let original = src
+        .fo34
+        .and_then(|f| f.read(&d.path).ok())
+        .and_then(|b| nif::Nif::parse(&b).ok());
+    if let Some(old) = original.as_ref().and_then(|n| n.summary().size())
         && let Some(new) = s.size()
     {
         let r = new / old.max(1e-3);
@@ -192,11 +231,58 @@ fn apply_one(
             ));
         }
     }
+    let mut bytes = bytes;
     if s.has_collision {
         a.warnings
             .push("has collision from the replacement; the original's collision is gone".into());
     } else {
-        a.warnings.push("no collision in the replacement".into());
+        // FO76 ports come out of Mesh Converter without collision. Reuse the
+        // original's when it is the same size.
+        let msg = match original.as_ref().map(collision::take) {
+            None => "no collision in the replacement".to_string(),
+            Some(Ok(None)) => "no collision (the original has none either)".to_string(),
+            Some(Err(e)) => {
+                format!(
+                    "no collision in the replacement; the original's can't be reused: {}",
+                    reason(&e)
+                )
+            }
+            // Bounds through the node transforms: shapes under a moved
+            // node must be compared where they are drawn.
+            Some(Ok(Some(c))) => match original
+                .as_ref()
+                .and_then(collision::placed_bounds)
+                .zip(collision::placed_bounds(&nif::Nif::parse(&bytes)?))
+                .and_then(|(o, n)| fit(o, n))
+            {
+                Some((_, off)) if off > 0.25 => format!(
+                    "no collision in the replacement; the original's is not reused because the \
+                     two sit differently around their origin (centres {:.0}% of the size apart)",
+                    off * 100.0
+                ),
+                Some((r, _)) if (0.8..=1.25).contains(&r) => {
+                    let mut n = nif::Nif::parse(&bytes)?;
+                    match collision::give(&mut n, &c) {
+                        Ok(()) => {
+                            bytes = n.to_bytes();
+                            "collision copied from the original: walk into it in the test cell"
+                                .to_string()
+                        }
+                        Err(e) => format!(
+                            "no collision in the replacement; the original's can't be added: {}",
+                            reason(&e)
+                        ),
+                    }
+                }
+                Some((r, _)) => format!(
+                    "no collision in the replacement; the original's is not reused because the sizes differ (x{r:.2})"
+                ),
+                None => "no collision in the replacement; the original's is not reused because \
+                         the sizes are unknown (rotated parts, or no bounds)"
+                    .to_string(),
+            },
+        };
+        a.warnings.push(msg);
     }
     write(out, &d.path, &bytes)?;
     a.written.push(d.path.clone());
@@ -222,6 +308,10 @@ fn apply_one(
                             .map(|(_, t)| paths::under_root(t, "textures")),
                     );
                 }
+            } else if !in_game(src, &mp) {
+                // Neither the mod nor the game has it: the mesh renders with
+                // a missing material (usually untextured or purple).
+                a.warnings.push(format!("missing material {mp}"));
             }
         }
         for t in wanted {
@@ -236,8 +326,7 @@ fn apply_one(
                     }
                 }
                 Err(_) => {
-                    let in_fo4 = src.fo4.is_some_and(|f| f.contains(&t));
-                    if !in_fo4 {
+                    if !in_game(src, &t) {
                         a.warnings.push(format!("missing texture {t}"));
                     }
                 }
@@ -319,6 +408,31 @@ mod tests {
         );
         assert!(!out.join("ncr.esp").exists() && !out.join("NCR.esp").exists());
         assert_eq!(done[1].status, "skipped");
+        assert!(
+            !done[0]
+                .warnings
+                .iter()
+                .any(|w| w.contains("missing material")),
+            "{:?}",
+            done[0].warnings
+        );
+
+        // Without the material in the fan-made folder or FO4, say so.
+        std::fs::remove_file(fan.join("materials/clutter/can01.bgsm")).unwrap();
+        let fan_src = DataSource::open("fanmade:98945", &fan, true).unwrap();
+        let src = Sources {
+            fanmade: [("fanmade:98945".to_string(), &fan_src)].into(),
+            ..src
+        };
+        let done = run(&rows[..1], &src, &dir.join("mod2"), false);
+        assert!(
+            done[0]
+                .warnings
+                .iter()
+                .any(|w| w == "missing material materials/clutter/can01.bgsm"),
+            "{:?}",
+            done[0].warnings
+        );
     }
 
     #[test]
@@ -344,6 +458,95 @@ mod tests {
             done[0].warnings[0].contains("not FO4 format"),
             "{:?}",
             done[0]
+        );
+    }
+
+    /// A FO76 port without collision takes the FO34 original's, which is
+    /// the same size; one of another size does not.
+    #[test]
+    fn ports_without_collision_reuse_the_originals() {
+        let dir = tempdir();
+        let c = collision::Collision {
+            flags: 0x80,
+            body_id: 0,
+            data_type: "bhkPhysicsSystem".into(),
+            data: vec![4, 0, 0, 0, 1, 2, 3, 4],
+            bsx: Some(0xC2),
+        };
+        let mut orig = nif::Nif::parse(&fixtures::fo4_mesh()).unwrap();
+        collision::give(&mut orig, &c).unwrap();
+        put(&dir.join("fo34"), "meshes/can01.nif", &orig.to_bytes());
+        put(&dir.join("fo76"), "meshes/can01.nif", &fixtures::fo4_mesh());
+        let fo34 = DataSource::open("fo34", &dir.join("fo34"), true).unwrap();
+        let fo76 = DataSource::open("fo76", &dir.join("fo76"), true).unwrap();
+        let rows = vec![Decision {
+            path: "meshes/can01.nif".into(),
+            decision: "fo76".into(),
+            source: "fo76".into(),
+            candidate: "meshes/can01.nif".into(),
+        }];
+        let src = Sources {
+            fo34: Some(&fo34),
+            fo4: None,
+            fo76_meshes: Some(&fo76),
+            fanmade: BTreeMap::new(),
+        };
+        let out = dir.join("out");
+        let done = run(&rows, &src, &out, false);
+        assert_eq!(done[0].status, "written", "{:?}", done[0]);
+        assert!(
+            done[0]
+                .warnings
+                .iter()
+                .any(|w| w.starts_with("collision copied from the original")),
+            "{:?}",
+            done[0].warnings
+        );
+        let got = nif::Nif::parse(&std::fs::read(out.join("meshes/can01.nif")).unwrap()).unwrap();
+        assert_eq!(collision::take(&got).unwrap(), Some(c));
+
+        // The same can, modelled 20 units higher above its origin: the
+        // original's collision would float below it.
+        let mut high = nif::Nif::parse(&fixtures::fo4_mesh()).unwrap();
+        high.blocks[1][80..84].copy_from_slice(&30f32.to_le_bytes());
+        put(&dir.join("fo76"), "meshes/can01.nif", &high.to_bytes());
+        let fo76 = DataSource::open("fo76", &dir.join("fo76"), true).unwrap();
+        let src = Sources {
+            fo76_meshes: Some(&fo76),
+            ..src
+        };
+        let out = dir.join("out2");
+        let done = run(&rows, &src, &out, false);
+        assert!(
+            done[0]
+                .warnings
+                .iter()
+                .any(|w| w.contains("sit differently around their origin")),
+            "{:?}",
+            done[0].warnings
+        );
+        let got = nif::Nif::parse(&std::fs::read(out.join("meshes/can01.nif")).unwrap()).unwrap();
+        assert_eq!(collision::take(&got).unwrap(), None);
+
+        // Same local bounds, but the shape itself is moved 20 units up:
+        // compared where it is drawn, it doesn't fit either.
+        let mut moved = nif::Nif::parse(&fixtures::fo4_mesh()).unwrap();
+        moved.blocks[1][24..28].copy_from_slice(&20f32.to_le_bytes());
+        assert_eq!(moved.summary().bounds, orig.summary().bounds);
+        put(&dir.join("fo76"), "meshes/can01.nif", &moved.to_bytes());
+        let fo76 = DataSource::open("fo76", &dir.join("fo76"), true).unwrap();
+        let src = Sources {
+            fo76_meshes: Some(&fo76),
+            ..src
+        };
+        let done = run(&rows, &src, &dir.join("out3"), false);
+        assert!(
+            done[0]
+                .warnings
+                .iter()
+                .any(|w| w.contains("sit differently around their origin")),
+            "{:?}",
+            done[0].warnings
         );
     }
 }

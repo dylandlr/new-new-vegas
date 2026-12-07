@@ -248,3 +248,93 @@ impl DataSource {
         }
     }
 }
+
+/// Write `root/rel` through a temporary file and a rename, so a crash or a
+/// full disk never leaves a half-written file where the game or the next
+/// step would read it.
+pub fn write_atomic(root: &Path, rel: &str, bytes: &[u8]) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let p = root.join(rel);
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = p.with_file_name(format!(
+        "{name}.nnv-tmp-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, &p).map_err(|e| {
+        std::fs::remove_file(&tmp).ok();
+        anyhow::Error::from(e).context(format!("writing {}", p.display()))
+    })
+}
+
+/// Read `path` from the mod folder `out` when an earlier step (or an
+/// earlier run) wrote it there, else from `src`. Steps that change Fallout
+/// 34's files read this way, so their fixes stack instead of each one
+/// starting again from the original. The flag is true for the mod copy.
+pub fn read_mod_first(out: &Path, src: &DataSource, path: &str) -> Result<(Vec<u8>, bool)> {
+    read_mod_first_older(out, src, path, None)
+}
+
+/// [`read_mod_first`], but a mod copy modified at or after `started` (one
+/// this same run wrote, for a file several items share) is ignored, so
+/// what each item sees does not depend on thread timing.
+pub fn read_mod_first_older(
+    out: &Path,
+    src: &DataSource,
+    path: &str,
+    started: Option<std::time::SystemTime>,
+) -> Result<(Vec<u8>, bool)> {
+    let p = out.join(path);
+    if let Some(t) = started
+        && std::fs::metadata(&p)
+            .and_then(|m| m.modified())
+            .is_ok_and(|m| m >= t)
+    {
+        return Ok((src.read(path)?, false));
+    }
+    match std::fs::read(&p) {
+        Ok(b) => Ok((b, true)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((src.read(path)?, false)),
+        Err(e) => Err(e).with_context(|| format!("reading {}", p.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn mod_copy_first_unless_this_run_wrote_it() {
+        let root = crate::testutil::tempdir();
+        let (data, out) = (root.join("data"), root.join("mod"));
+        for (dir, body) in [(&data, "orig"), (&out, "mod")] {
+            std::fs::create_dir_all(dir.join("textures")).unwrap();
+            std::fs::write(dir.join("textures/a.dds"), body).unwrap();
+        }
+        let src = DataSource::open("t", &data, true).unwrap();
+        let read = |started| {
+            let (b, from_mod) =
+                read_mod_first_older(&out, &src, "textures/a.dds", started).unwrap();
+            (String::from_utf8(b).unwrap(), from_mod)
+        };
+        assert_eq!(read(None), ("mod".into(), true));
+        // Written before this run started: used.
+        let later = SystemTime::now() + Duration::from_secs(3600);
+        assert_eq!(read(Some(later)), ("mod".into(), true));
+        // Written at or after the run started: ignored.
+        let earlier = SystemTime::now() - Duration::from_secs(3600);
+        assert_eq!(read(Some(earlier)), ("orig".into(), false));
+        // Not in the mod folder at all.
+        std::fs::remove_file(out.join("textures/a.dds")).unwrap();
+        assert_eq!(read(None), ("orig".into(), false));
+    }
+}

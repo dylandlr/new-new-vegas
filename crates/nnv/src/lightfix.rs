@@ -369,6 +369,20 @@ mod tests {
         let mut d2 = d.clone();
         scale_diffuse(&mut d2, ds);
         assert!((profile::linear_luma(&d2) - 0.20).abs() < 0.01);
+
+        // A second pass over the fixed material and texture (what running
+        // lightfix --apply again reads from the mod folder) changes nothing.
+        let again = assess(
+            &fixed,
+            Some(&d2),
+            Some(&s),
+            Some(&n),
+            "metal",
+            &metal_profile(),
+            &FixOptions::default(),
+        );
+        assert!(!again.fix.changes_material(), "{:?}", again.fix);
+        assert_eq!(again.fix.diffuse_scale, None, "{:?}", again.findings);
     }
 
     #[test]
@@ -400,6 +414,21 @@ mod tests {
         let after =
             shader::parse_fo4(&nnv_formats::nif::Nif::parse(&nif.to_bytes()).unwrap(), 2).unwrap();
         assert!((after.specular_strength - 2.0).abs() < 0.02);
+
+        // Checking the patched mesh again (a second lightfix --meshes run
+        // reads it back from the mod folder) patches nothing more.
+        let m2 = shader_as_material(&after, shader::main_maps(&ts));
+        let again = assess(
+            &m2,
+            Some(&d),
+            Some(&s),
+            None,
+            "metal",
+            &metal_profile(),
+            &FixOptions::default(),
+        );
+        let (patch2, _) = fix_to_patch(&again.fix);
+        assert_eq!(patch2, shader::Patch::default(), "{:?}", again.findings);
     }
 
     #[test]

@@ -125,6 +125,18 @@ pub struct MaterialFacts {
     pub specular_mult: Option<f32>,
 }
 
+/// Folder of generated precombined geometry; not inventoried as assets.
+const PRECOMBINED: &str = "meshes/precombined/";
+
+/// Number of precombined mesh files in a data source.
+pub fn precombined_files(source: &DataSource) -> usize {
+    source
+        .files
+        .keys()
+        .filter(|p| p.starts_with(PRECOMBINED))
+        .count()
+}
+
 /// Build the inventory for `source`. `fallbacks` are searched when checking
 /// whether referenced files exist (normally the base game). `plugins` give
 /// placement counts.
@@ -142,7 +154,7 @@ pub fn build(
             matches!(
                 classify::kind(&f.path),
                 Kind::Mesh | Kind::Texture | Kind::Material | Kind::Lod
-            )
+            ) && !f.path.starts_with(PRECOMBINED)
         })
         .collect();
 
@@ -155,6 +167,9 @@ pub fn build(
         if let Some(u) = uses.get(&a.path) {
             a.placements = u.placements;
             a.editor_ids = u.editor_ids.clone();
+            if u.precombined > 0 {
+                a.issues.push(format!("precombined:{}", u.precombined));
+            }
         }
         if let Some(m) = &a.mesh {
             for t in &m.textures {
@@ -392,6 +407,8 @@ fn issue_weight(issue: &str) -> f64 {
         "no_mips" | "uncompressed" => 1.0,
         "normal_format" => 0.5,
         "inline_shader" => 1.0,
+        // Not a flaw of the asset: a warning that replacements won't show.
+        "precombined" => 0.0,
         _ => 0.5,
     }
 }
@@ -453,10 +470,36 @@ pub fn totals(assets: &[Asset]) -> Totals {
     t
 }
 
-/// Render a short markdown report.
-pub fn report_markdown(label: &str, assets: &[Asset], top: usize) -> String {
+/// Render a short markdown report. `precombined_files` is the number of
+/// files under `meshes/precombined/` (see [`precombined_files`]).
+pub fn report_markdown(
+    label: &str,
+    assets: &[Asset],
+    top: usize,
+    precombined_files: usize,
+) -> String {
     let t = totals(assets);
     let mut s = format!("# Inventory: {label}\n\n{} assets.\n\n", assets.len());
+    let hidden: Vec<&Asset> = assets
+        .iter()
+        .filter(|a| a.issues.iter().any(|i| i.starts_with("precombined:")))
+        .collect();
+    if precombined_files > 0 || !hidden.is_empty() {
+        let placements: u64 = hidden
+            .iter()
+            .flat_map(|a| &a.issues)
+            .filter_map(|i| i.strip_prefix("precombined:")?.parse::<u64>().ok())
+            .sum();
+        s += &format!(
+            "## Precombined meshes\n\n{precombined_files} precombined mesh files in this data. \
+             {} meshes have {placements} placements inside precombined meshes (issue \
+             `precombined:<n>`). Fallout 4 draws those placements from the precombined \
+             files, so a replaced or subdivided mesh does not show there until the \
+             precombines are rebuilt. Only cells and references in the same plugin are \
+             matched.\n\n",
+            hidden.len()
+        );
+    }
     let table = |title: &str, m: &BTreeMap<String, usize>| {
         let mut out = format!("## {title}\n\n| | count |\n|---|---:|\n");
         for (k, v) in m {
@@ -555,7 +598,35 @@ mod tests {
 
         // Sorted by priority: the placed, unconverted mesh comes first.
         assert_eq!(assets[0].path, "meshes/fallout34/clutter/barrel01.nif");
-        let md = report_markdown("fo34", &assets, 10);
+        let md = report_markdown("fo34", &assets, 10, 0);
         assert!(md.contains("stream_fo3_fnv"));
+        assert!(!md.contains("Precombined"));
+    }
+
+    #[test]
+    fn flags_placements_inside_precombined_meshes() {
+        let dir = tempdir();
+        let root = dir.as_path();
+        write(
+            root,
+            "meshes/fallout34/clutter/barrel01.nif",
+            &nnv_formats::fixtures::fo4_mesh(),
+        );
+        write(
+            root,
+            "meshes/precombined/0000abcd_1234_oc.nif",
+            &nnv_formats::fixtures::fo4_mesh(),
+        );
+        let plugin =
+            nnv_formats_test::plugin_placing_precombined("Fallout34\\Clutter\\Barrel01.nif", 5, 3);
+        let plugins = vec![esp::Plugin::parse("Fallout34.esm", &plugin).unwrap()];
+        let src = DataSource::open("fo34", root, false).unwrap();
+        let assets = build(&src, &[], &plugins, &Options::default());
+        assert_eq!(assets.len(), 1, "precombined files are not assets");
+        assert_eq!(assets[0].placements, 5);
+        assert!(assets[0].issues.contains(&"precombined:3".to_string()));
+        let md = report_markdown("fo34", &assets, 10, precombined_files(&src));
+        assert!(md.contains("1 precombined mesh files"), "{md}");
+        assert!(md.contains("1 meshes have 3 placements"), "{md}");
     }
 }

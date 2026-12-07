@@ -27,7 +27,7 @@ use crate::classify;
 use crate::lightfix::{self, FixOptions};
 use crate::profile::Profile;
 use crate::vfs::DataSource;
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use nnv_formats::bgsm::{Bgem, Bgsm, Material};
 use nnv_formats::dds::{self, Dds, Format, Image, MipFilter};
 use nnv_formats::paths;
@@ -355,11 +355,7 @@ pub struct Row {
 }
 
 fn write_file(out_root: &Path, canonical: &str, bytes: &[u8]) -> Result<()> {
-    let p = out_root.join(canonical);
-    if let Some(dir) = p.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(&p, bytes).with_context(|| format!("writing {}", p.display()))
+    crate::vfs::write_atomic(out_root, canonical, bytes)
 }
 
 fn load(src: &DataSource, material_tex: &str) -> Option<(String, Vec<u8>)> {
@@ -399,11 +395,41 @@ fn copy_tex(src: &DataSource, out_root: &Path, tex: &str, prefix: &str, row: &mu
     }
 }
 
-fn s_name_for(m: &Bgsm) -> String {
-    let base = if !m.lighting_texture.is_empty() {
+/// A material's path without `materials/` and `.bgsm` (`a/b`).
+fn material_rel(material: &str) -> String {
+    let p = paths::normalize(material);
+    let p = p.strip_prefix("materials/").unwrap_or(&p);
+    p.strip_suffix(".bgsm").unwrap_or(p).to_string()
+}
+
+/// A tag for textures that must be told apart per material: the material's
+/// name and a hash of its whole path (`materials/a/b.bgsm` -> `b_1c2d3e4f`),
+/// so materials of the same name in other folders never share it.
+fn material_tag(material: &str) -> String {
+    let rel = material_rel(material);
+    let name = rel.rsplit('/').next().unwrap_or(&rel);
+    // FNV-1a, 32 bit: stable across runs and platforms.
+    let h = rel.bytes().fold(0x811c_9dc5u32, |h, b| {
+        (h ^ b as u32).wrapping_mul(0x0100_0193)
+    });
+    format!("{name}_{h:08x}")
+}
+
+/// `dir/x_d.dds` with `suffix` "_d" and tag `t` -> `dir/x_t_d.dds`.
+fn tagged(path: &str, suffix: &str, tag: &str) -> String {
+    let stem = path.strip_suffix(".dds").unwrap_or(path);
+    let stem = stem.strip_suffix(suffix).unwrap_or(stem);
+    format!("{stem}_{tag}{suffix}.dds")
+}
+
+fn s_name_for(material: &str, m: &Bgsm) -> String {
+    let base = if !m.lighting_texture.trim().is_empty() {
         &m.lighting_texture
-    } else {
+    } else if !m.diffuse_texture.trim().is_empty() {
         &m.diffuse_texture
+    } else {
+        // No texture to name it after: name it after the material.
+        return format!("textures/{}_s.dds", material_rel(material));
     };
     let p = paths::under_root(base, "textures");
     let stem = p.trim_end_matches(".dds");
@@ -419,7 +445,7 @@ fn convert_one(
     material: &str,
     out_root: &Path,
     prof: Option<&Profile>,
-    shared_diffuse: &BTreeSet<String>,
+    shared: &Shared,
     opts: &ConvertOptions,
 ) -> Result<Row> {
     let mut row = Row {
@@ -474,7 +500,12 @@ fn convert_one(
             );
             row.metal_fraction = tex.metal_fraction;
             o.specular_color = tex.spec_color;
-            let s_path = retarget(&opts.prefix, &s_name_for(&m));
+            let s_name = s_name_for(material, &m);
+            let mut s_path = retarget(&opts.prefix, &s_name);
+            if shared.smooth_spec.contains(&s_name) {
+                // Other materials build this map from other inputs.
+                s_path = tagged(&s_path, "_s", &material_tag(material));
+            }
             o.smooth_spec_texture = material_string(&s_path);
 
             if let Some(p) = prof {
@@ -504,13 +535,9 @@ fn convert_one(
             // Diffuse: re-encode only when the pixels changed.
             if let Some((d_path, d_bytes)) = &d_in {
                 let mut to = retarget(&opts.prefix, d_path);
-                if tex.diffuse_changed && shared_diffuse.contains(d_path) {
+                if tex.diffuse_changed && shared.diffuse.contains(d_path) {
                     // Another material darkens the same diffuse differently.
-                    let stem = paths::stem(material);
-                    to = format!(
-                        "{}_{stem}_d.dds",
-                        to.trim_end_matches(".dds").trim_end_matches("_d")
-                    );
+                    to = tagged(&to, "_d", &material_tag(material));
                 }
                 let bytes = match (&tex.diffuse, tex.diffuse_changed) {
                     (Some(img), true) => {
@@ -564,24 +591,40 @@ pub fn run(
     prof: Option<&Profile>,
     opts: &ConvertOptions,
 ) -> Vec<Row> {
-    // Diffuse maps used by more than one material with different _l/_r.
-    let mut users: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
+    // Output textures that several materials would build from different
+    // inputs: a diffuse darkened by other _l/_r maps or another class's
+    // lighting fix, a _s map from other textures or smoothness. Those get a
+    // name per material, so no material shows another's result.
+    let mut d_users: BTreeMap<String, BTreeSet<(String, String, String, u32)>> = BTreeMap::new();
+    let mut s_users: BTreeMap<String, BTreeSet<(String, String, String, u32)>> = BTreeMap::new();
     for m in materials {
         if let Ok(Material::Bgsm(b)) = src.read(m).and_then(|b| Ok(Material::parse(&b)?)) {
-            users
-                .entry(paths::under_root(&b.diffuse_texture, "textures"))
+            let (d, l, r) = (
+                paths::under_root(&b.diffuse_texture, "textures"),
+                normalize(&b.lighting_texture),
+                normalize(&b.specular_texture),
+            );
+            // The class only changes the diffuse when lighting is fixed.
+            let class = match prof {
+                Some(_) => classify::material_class(m).0.to_string(),
+                None => String::new(),
+            };
+            d_users.entry(d.clone()).or_default().insert((
+                l.clone(),
+                r.clone(),
+                class,
+                b.smoothness.to_bits(),
+            ));
+            s_users
+                .entry(s_name_for(m, &b))
                 .or_default()
-                .insert((
-                    normalize(&b.lighting_texture),
-                    normalize(&b.specular_texture),
-                ));
+                .insert((d, l, r, b.smoothness.to_bits()));
         }
     }
-    let shared: BTreeSet<String> = users
-        .into_iter()
-        .filter(|(_, v)| v.len() > 1)
-        .map(|(k, _)| k)
-        .collect();
+    let shared = Shared {
+        diffuse: many(d_users),
+        smooth_spec: many(s_users),
+    };
     let mut rows: Vec<Row> = materials
         .par_iter()
         .map(|m| {
@@ -598,6 +641,23 @@ pub fn run(
 
 fn normalize(p: &str) -> String {
     paths::normalize(p)
+}
+
+/// Keys used with more than one distinct value.
+fn many<T>(m: BTreeMap<String, BTreeSet<T>>) -> BTreeSet<String> {
+    m.into_iter()
+        .filter(|(_, v)| v.len() > 1)
+        .map(|(k, _)| k)
+        .collect()
+}
+
+/// Output texture paths more than one material would write differently.
+#[derive(Debug, Default)]
+pub struct Shared {
+    /// Diffuse maps (input paths).
+    pub diffuse: BTreeSet<String>,
+    /// `_s` maps (names before the prefix is applied).
+    pub smooth_spec: BTreeSet<String>,
 }
 
 /// Materials used by a list of Fallout 76 meshes (canonical paths), read
@@ -828,6 +888,107 @@ mod tests {
             std::fs::read(out.join("textures/nnv76/setdressing/barrels/metalbarrel_n.dds"))
                 .unwrap(),
             n_bytes
+        );
+    }
+
+    /// Two materials in different folders with the same name share a diffuse
+    /// and a lighting map but differ in reflectance and smoothness; a third
+    /// has no textures at all. No output may be written by two materials.
+    #[test]
+    fn materials_sharing_inputs_get_their_own_outputs() {
+        let dir = tempdir();
+        let src_root = dir.join("fo76");
+        let out = dir.join("out");
+        let tex = |img: &Image| Dds::encode(img, Format::Rgba8, MipFilter::Linear, true).unwrap();
+        put(
+            &src_root,
+            "textures/shared/barrel_d.dds",
+            &tex(&Image::filled(16, 16, [180, 180, 180, 255])),
+        );
+        put(
+            &src_root,
+            "textures/shared/barrel_l.dds",
+            &tex(&Image::filled(16, 16, [200, 255, 0, 255])),
+        );
+        put(
+            &src_root,
+            "textures/shared/barrel_r1.dds",
+            &tex(&Image::filled(16, 16, [240, 220, 190, 255])),
+        );
+        put(
+            &src_root,
+            "textures/shared/barrel_r2.dds",
+            &tex(&Image::filled(16, 16, [56, 56, 56, 255])),
+        );
+        for (folder, r, smooth) in [("a", "barrel_r1", 1.0), ("b", "barrel_r2", 0.5)] {
+            let mut m = Bgsm::new(20);
+            m.diffuse_texture = "shared\\barrel_d.dds".into();
+            m.lighting_texture = "shared\\barrel_l.dds".into();
+            m.specular_texture = format!("shared\\{r}.dds");
+            m.smoothness = smooth;
+            put(
+                &src_root,
+                &format!("materials/{folder}/barrel.bgsm"),
+                &Material::Bgsm(Box::new(m)).to_bytes(),
+            );
+        }
+        put(
+            &src_root,
+            "materials/c/plain.bgsm",
+            &Material::Bgsm(Box::new(Bgsm::new(20))).to_bytes(),
+        );
+        let src = DataSource::open("fo76", &src_root, true).unwrap();
+        let rows = run(
+            &src,
+            &[
+                "materials/a/barrel.bgsm".into(),
+                "materials/b/barrel.bgsm".into(),
+                "materials/c/plain.bgsm".into(),
+            ],
+            &out,
+            None,
+            &ConvertOptions::default(),
+        );
+        for r in &rows {
+            assert!(r.error.is_none(), "{}: {:?}", r.material, r.error);
+        }
+        let mut seen = BTreeSet::new();
+        for r in &rows {
+            for w in &r.written {
+                assert!(seen.insert(w.clone()), "{w} written twice");
+            }
+        }
+        let written = |i: usize| rows[i].written.clone();
+        let (ta, tb) = (
+            material_tag("materials/a/barrel.bgsm"),
+            material_tag("materials/b/barrel.bgsm"),
+        );
+        assert!(ta.starts_with("barrel_") && ta != tb, "{ta} {tb}");
+        assert!(
+            written(0).contains(&format!("textures/nnv76/shared/barrel_{ta}_s.dds")),
+            "{:?}",
+            written(0)
+        );
+        assert!(
+            written(1).contains(&format!("textures/nnv76/shared/barrel_{tb}_s.dds")),
+            "{:?}",
+            written(1)
+        );
+        // The metal one darkens the diffuse, under a name of its own.
+        assert!(
+            written(0).contains(&format!("textures/nnv76/shared/barrel_{ta}_d.dds")),
+            "{:?}",
+            written(0)
+        );
+        // Folder separators can't make two tags equal.
+        assert_ne!(
+            material_tag("materials/a/b_c.bgsm"),
+            material_tag("materials/a_b/c.bgsm")
+        );
+        assert!(
+            written(2).contains(&"textures/nnv76/c/plain_s.dds".to_string()),
+            "{:?}",
+            written(2)
         );
     }
 

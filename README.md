@@ -22,11 +22,15 @@ This repository contains code only, never game files.
 | `nnv inventory` | Classifies every file of a data folder (archives and loose files), counts how often each mesh is placed in the world, flags problems (FNV-era meshes, low-res textures, missing files, old material versions) and ranks what to work on. |
 | `nnv profile` | Measures Fallout 4's own materials per surface class (metal, wood, stone...): brightness, specular, gloss, environment maps. |
 | `nnv match` | Proposes a FO4, FO76 or fan-made replacement for every mesh, in the order above, and flags NCR, Legion, Strip and securitron assets with the fan-made mods to check. Writes a review table. |
+| `nnv review` | Merges a language model's answers to the review questions into the review table, refusing any answer that is not one of the asset's candidates. |
 | `nnv convert76` | Converts Fallout 76 materials and textures to Fallout 4 (BGSM v20-22 to v2; `_l` + `_r` to `_s`; metal diffuse darkened) and corrects their lighting against the profile. |
 | `nnv lightfix` | Checks FO4-format materials (Fallout 34 output, ported assets) against the profile and writes fixed copies. With `--meshes`, does the same for meshes whose shaders carry their own lighting values instead of a `.bgsm`, and patches those values in the mesh. |
 | `nnv nif retarget` | Points converted meshes at the converted materials and textures. |
 | `nnv upscale` | Enlarges low-resolution textures: an AI upscaler you supply (such as Real-ESRGAN) for colour maps, bicubic plus renormalizing for normal maps, bicubic for other data maps. |
-| `nnv apply` | Writes the replacements you accepted in the review table into the override mod, at the Fallout 34 paths they replace. Skips skinned meshes unless asked. |
+| `nnv subdivide` | Adds polygons to meshes that got no replacement: rounds curved surfaces and rims, leaves flat faces and boxy shapes alone. |
+| `nnv tangents` | Rebuilds broken tangent frames (missing, zero, swapped or flipped), the usual cause of wrong normal-map lighting on converted meshes. Leaves good ones alone. |
+| `nnv testcell` | Writes `NNVTestCell.esp`: one interior cell with even lighting where every changed mesh stands next to Fallout 34's original, for checking in game. |
+| `nnv apply` | Writes the replacements you accepted in the review table into the override mod, at the Fallout 34 paths they replace. Skips skinned meshes unless asked. Gives a replacement without collision the original's, when the sizes match. |
 | `nnv ba2`, `nnv bsa` | List, extract and (BA2 only) pack archives. |
 | `nnv extract` | Copy listed files out of a whole data folder, whichever archive they are in. |
 | `nnv nif info`, `nnv material info`, `nnv material from-json`, `nnv plugin`, `nnv dds` | Inspect single files; edit a material as JSON. |
@@ -48,7 +52,15 @@ Verified:
   extracts byte for byte; the BA2 texture rebuilt from its chunks matches the
   loose original exactly.
 - Real FO4 `.bgsm`/`.bgem` files (7) and FO4 and FNV meshes (7) from public
-  NIF test sets parse and write back byte for byte.
+  NIF test sets parse and write back byte for byte, and so does the vertex
+  and triangle data of all 6 shapes in the 4 FO4 meshes (3 of them skinned).
+  The segment data of the 3 segmented shapes reads in full and adds up.
+- Tangent convention: on those 6 shapes the stored tangent runs along the
+  texture's V direction and the bitangent along U, for every vertex whose
+  UVs define them. `nnv tangents` leaves all 6 untouched, and when their
+  frames are swapped, zeroed or removed it rebuilds them to within 1 to 3
+  degrees of Bethesda's (median), with at most 0.11% of vertices more than
+  45 degrees off.
 
 Not verified yet (needs your game files; `nnv selftest` checks most of it):
 - Anything from Fallout 76: meshes, materials, archives.
@@ -59,11 +71,41 @@ Not verified yet (needs your game files; `nnv selftest` checks most of it):
   as `inline_shader`, and `nnv lightfix --meshes` checks them. The inline
   shader layout parses exactly on the 5 shaders of 4 real FO4 meshes;
   `nnv selftest` checks it on many more.
+- Colour space of converted FO76 diffuse maps. `nnv convert76` writes the
+  ones it changes as plain (non-sRGB) BC1/BC3. That is right if Fallout 4's
+  own colour textures are plain too; the texture lines of `nnv selftest`
+  list every format seen per game, which settles it. `upscale` and
+  `lightfix` keep each texture's own sRGB flag, so they never change how
+  bright a texture samples.
 - How converted FO76 assets look in game. The conversion formulas are a
   reasoned starting point (see below), not tuned against screenshots.
+- How subdivided meshes look in game. On two real FO4 meshes the output
+  parses, writes back, and looks right in an offline render (a rounder
+  alarm-clock top and cigarette-machine drum, panels and screen outline
+  unchanged), but nobody has looked at it under the game's lighting. The
+  same holds for skinned, segmented meshes (`--include-skinned`): two real
+  FO4 helmets come out rounder in an offline render, with segment ranges
+  and bone weights that check out, but nobody has worn one in game.
+- Whether Fallout 34's meshes have broken tangents at all, and how fixed
+  ones look in game. `nnv selftest` now also counts, per game, how many
+  shapes `nnv tangents` would rebuild; on Bethesda's own FO4 meshes that
+  should be close to none, which checks the convention on thousands of
+  meshes instead of 6.
+- The test cell plugin has not been loaded by the game, the Creation Kit
+  or xEdit. Its header is byte for byte the one the Creation Kit writes
+  (checked against a real FO4 plugin), its cell group nesting and block
+  numbers match a Creation Kit-made Starfield plugin, and `nnv`'s own
+  plugin reader finds every reference and its mesh, but the cell, lighting
+  and static records are built from xEdit's definitions only. Open it in
+  xEdit first; it should load with no errors.
 - Match quality on real names. Matching is by file and editor-ID names, so it
   finds `MetalBarrel01` for `NVMetalBarrel01` but cannot know that two
   differently named objects look alike.
+  The language-model pass (`nnv review`) is meant to catch that; the merge
+  is tested, the quality of a model's answers is not.
+- Precombined meshes: the check has only run on synthetic plugins, and
+  whether Fallout 34 ships any is unknown (`nnv selftest` and
+  `nnv inventory` report it).
 
 Not done:
 - Mesh conversion from Fallout 76 (NIF stream 155) to Fallout 4 (130). Use
@@ -71,15 +113,33 @@ Not done:
   Windows) for that step; it keeps the `meshes\...` paths and does not touch
   materials or textures, which is the part `nnv convert76` does. Not tested
   here. Its README says collision is not migrated (`--no-collision`) and that
-  skinned meshes need a target skeleton.
+  skinned meshes need a target skeleton. `nnv apply` makes up for the
+  collision: a replacement without any gets the Fallout 34 original's
+  collision when their sizes are within 1.25x of each other, their centres
+  are within a quarter of that size of each other, the original
+  has exactly one Fallout 4 collision object on untransformed nodes, and it
+  has no animation, and neither has the replacement. Sizes and centres are
+  measured where the shapes are drawn (through node offsets and scales;
+  meshes with rotated parts are not compared). Otherwise the report says
+  why not. The collision object
+  and its Havok data are copied as they are (the layout checks out on a real
+  FO4 alarm clock moved onto two real helmets), and BSXFlags bits 1, 6 and 7
+  (collision, dynamic, articulated) are carried over (bit 1 is set when the
+  original has no BSXFlags); that those are the
+  bits that matter is from nif.xml, not tested in game. `nnv selftest`
+  counts how many game meshes have collision it could reuse.
 - Placement fixes. `nnv apply` warns when a replacement's size differs from
-  the original by more than 1.5x, but a mesh with a different origin can
-  still float or sink; that shows only in game.
-- Polygon increase (the other half of step 4).
+  the original by more than 1.5x, and `nnv testcell` flags a replacement
+  whose lowest point sits higher or lower than the original's
+  (`bottom_shift`), but nothing moves the mesh for you yet.
 - AI upscaling quality. `nnv upscale` only runs the program you give it; the
   default arguments are Real-ESRGAN ncnn-vulkan's (`-i -o -n -s`), so check
   them against your upscaler's `--help`. Without one it uses bicubic.
-- Collision, animations, LOD.
+- Polygon increase for LOD shapes (`BSMeshLODTriShape`): the meaning of
+  their per-level triangle counts is undocumented, so `nnv subdivide`
+  reports and skips them.
+- Collision for animated originals or replacements of another size, new
+  collision shapes, animations, LOD.
 
 ## Get `nnv.exe`
 
@@ -132,24 +192,35 @@ $work = "D:\nnv-work"
   --fo76 $fo76 `
   --fanmade "68882=D:\mods\ncr-ranger" "52147=D:\mods\create-a-bot" `
   --out "$work\match"
-# Review match\matches.csv. review.jsonl has one question per asset for a
-# language-model pass.
+# review.jsonl has one question per asset. Give it to a language model and
+# ask for one JSON line per asset back:
+#   {"asset": "<asset>", "answer": "<one candidate path, or none>", "why": "<one sentence>"}
+# then merge the answers (anything that is not a listed candidate is refused):
+.\nnv.exe review --matches "$work\match\matches.csv" --answers "$work\match\answers.jsonl"
+# That writes match\matches-reviewed.csv with a "review" column (agreed,
+# changed, rejected). Look it over and edit what you disagree with; the
+# commands below read it. (No language-model pass? Copy matches.csv to
+# matches-reviewed.csv and edit that.)
 
-# Convert the FO76 materials used by the meshes the review picked.
-.\nnv.exe convert76 --fo76 $fo76 --meshes "$work\match\matches.csv" `
+# Convert the FO76 materials used by the meshes the review picked. When
+# materials share a texture but would change it differently (other _l/_r,
+# smoothness or lighting fix), each gets its own copy, named after the
+# material path (barrel_d.dds -> barrel_<folder>_<material>_d.dds).
+.\nnv.exe convert76 --fo76 $fo76 --meshes "$work\match\matches-reviewed.csv" `
   --profile "$work\fo4-profile.json" --out "$work\mod"
 
 # Copy the FO76 meshes the review picked out of the FO76 archives, convert
 # them to FO4 format with Mesh Converter (its CLI, from its README):
-.\nnv.exe extract --data $fo76 --list "$work\match\matches.csv" --out "$work\fo76-picked"
+.\nnv.exe extract --data $fo76 --list "$work\match\matches-reviewed.csv" --out "$work\fo76-picked"
 #   python batch_nif.py "$work\fo76-picked\meshes" "$work\fo76-fo4" --direction 76-to-4 --no-collision
 # then point them at the converted materials:
 .\nnv.exe nif retarget "$work\fo76-fo4\meshes" "$work\fo76-ready\meshes" --converted "$work\mod"
 
-# Write the accepted replacements (fo4, fo76, fanmade rows of matches.csv)
+# Write the accepted replacements (fo4, fo76, fanmade rows of the table)
 # at the Fallout 34 paths. Edit decision/best_path in the CSV first to
-# overrule a proposal.
-.\nnv.exe apply --matches "$work\match\matches.csv" --fo34 $fo34 --fo4 $fo4 `
+# overrule a proposal. Replacements without collision (all FO76 ports) get
+# the original's when it fits; walk into them in the test cell.
+.\nnv.exe apply --matches "$work\match\matches-reviewed.csv" --fo34 $fo34 --fo4 $fo4 `
   --fo76-meshes "$work\fo76-ready" `
   --fanmade "68882=D:\mods\ncr-ranger" "52147=D:\mods\create-a-bot" `
   --out "$work\mod" --report "$work\apply-report.csv"
@@ -164,13 +235,99 @@ $work = "D:\nnv-work"
   --out "$work\lightfix-meshes.jsonl" --apply "$work\mod"
 ```
 
-Textures that got no replacement can be enlarged last:
+Textures and meshes that got no replacement are improved last:
 
 ```powershell
 # Low-res textures from the inventory, 2x, AI for colour maps:
 .\nnv.exe upscale --data $fo34 --list "$work\inventory\inventory.csv" --out "$work\mod" `
   --ai-exe "D:\tools\realesrgan\realesrgan-ncnn-vulkan.exe" --report "$work\upscale-report.csv"
+
+# More polygons for the meshes the review left at "upscale". Add
+# --include-skinned to do armour, clothing and creatures too.
+.\nnv.exe subdivide --data $fo34 --list "$work\match\matches-reviewed.csv" --out "$work\mod" `
+  --report "$work\subdivide-report.csv"
+
+# Last: rebuild broken tangent frames, on every Fallout 34 mesh (or pass
+# --list with a mesh list or inventory.csv). Add --add-missing to give
+# tangents to shapes that have none.
+.\nnv.exe tangents --data $fo34 --out "$work\mod" --report "$work\tangents-report.csv"
+
+# Look at the results in game: a test plugin with every changed mesh next
+# to its original (at most 200; --filter clutter to pick some).
+.\nnv.exe testcell --data $fo34 --mod "$work\mod" --out "$work\testcell"
 ```
+
+Install the mod folder, then `testcell` as a second mod after it, enable
+`NNVTestCell.esp`, and in the console type `coc NNVTestCell`, then `tcl` to
+fly (the cell has no floor). Each row has Fallout 34's original on the left
+(negative X) and the changed mesh on the right, both placed at the same
+height by their origin, the way the game places them: a replacement whose
+origin differs floats or sinks next to the original just as it would in
+the world. `nnvtest-index.csv` lists the rows and flags those
+(`bottom_shift`). The original keeps its own mesh but uses the same texture and
+material paths, so with lighting fixes installed both sides show the fixed
+materials: the comparison shows shape, tangent and in-mesh shader changes.
+Skinned meshes are left out (they need a body to show properly; wear
+them). The lighting is a fixed grey ambient plus one warm light from above,
+not a game location's.
+
+All steps write into the same mod folder. The steps that change Fallout
+34's own files (`lightfix --apply`, `upscale`, `subdivide`, `tangents`)
+start from the mod folder's copy when an earlier step already wrote one, so
+a lighting fix survives the polygon increase, and a mesh `apply` replaced
+gets its lighting checked instead of being overwritten with Fallout 34's
+original. Run them in the order above. Running `upscale` or `subdivide`
+again skips files that are already bigger in the mod folder, and a second
+`tangents` run finds nothing left to rebuild. A second `lightfix` pass
+over its own fixes changes nothing in the tests (a material and an inline
+shader; not yet seen on real files). To redo a step from scratch, delete
+its files from the mod folder first.
+
+How `nnv subdivide` works: each level (`--levels`, default 1) splits every
+triangle into four. New points on smooth edges sit on the curve the
+neighbouring normals describe (PN triangles); on hard edges such as a can's
+rim they follow the rim. Flat faces stay flat, and a shape where nothing
+would move is left alone rather than made heavier. Edges that would turn by
+more than `--max-angle` (40 degrees) stay straight, because those are
+usually box corners with smoothed shading, and curving them puffs panels
+into pillows. Collision stays as it was. The report lists every shape, what
+moved, and why a shape was skipped.
+
+Skinned meshes (armour, clothing, bodies, creatures) are left alone unless
+you pass `--include-skinned`. With it, each new point gets the average of
+its edge's two end points' bone weights (the four heaviest bones kept,
+rescaled to add up to 1), so it moves with the same bones. That is an
+approximation: check bends such as elbows and knees in game. Open borders
+stay straight, so a subdivided piece still meets the body or armour next to
+it without a gap in the rest pose; whether a hairline gap shows when the
+joint bends is untested. Segmented shapes (`BSSubIndexTriShape`, the ones
+with dismemberment and armour-slot segments) keep their segments: each
+triangle becomes four in the same place in the list, so every segment's
+triangle range is scaled by 4 per level.
+
+How `nnv tangents` works: a normal map is lit through each vertex's
+tangent and bitangent, and converters often leave those missing, zero,
+swapped or mirrored, which shows as shading that is too dark, too bright
+or lit from the wrong side. For every shape with UVs and normals it works
+out the frame the UVs imply and compares it with the stored one. A shape is
+rebuilt only when more than `--max-share` (5%) of its vertices are more than
+`--max-angle` (45 degrees) off or have a zero-length frame; artist-made
+frames on game meshes differ from the UV ones by 1 to 3 degrees, so they
+pass. Shapes without tangent data are reported, and get them with
+`--add-missing` (the vertex layout this writes matches all 6 real FO4
+shapes checked). Where a vertex's UVs collapse to a point or a line, the
+texture there is a smear and its frame is borrowed from its neighbours.
+
+Precombined meshes: Fallout 4 draws objects that are part of a cell's
+[precombined meshes](https://falloutck.uesp.net/wiki/Precombined_References)
+from the files under `meshes\precombined\`, not from the object's own mesh,
+so a replaced or subdivided mesh does not show on those objects until the
+precombines are rebuilt. `nnv inventory` reads each cell's precombined
+reference list and marks meshes placed inside one as `precombined:<n>`
+(n placements), and `summary.md` counts the precombined files; `nnv
+selftest` reports the cells per plugin. Not checked yet: whether Fallout 34
+ships any. Only a cell and references in the same plugin are matched, so a
+later patch plugin that rebuilds a cell's precombines is not seen.
 
 `$work\mod` is the override mod. For testing, copy its folders into the
 Fallout 4 `Data` folder as loose files; Fallout 4 only lets loose files
@@ -223,6 +380,8 @@ uses one `_s` map: specular level in red, gloss in green.
 | Plugins | xEdit record definitions |
 | DDS | Microsoft DirectX documentation |
 | FO76 material model | fo76utils |
+| Mesh vertex data (`BSVertexDesc`, `BSVertexData`) | niftools `nif.xml` |
+| Curved subdivision | PN triangles (Vlachos, Peters, Boyd, Mitchell, 2001) |
 
 ## Tests
 

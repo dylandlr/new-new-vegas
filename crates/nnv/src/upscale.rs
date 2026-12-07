@@ -61,7 +61,14 @@ pub struct Row {
     pub notes: Vec<String>,
 }
 
+/// The format to write an upscaled texture in, keeping the input's sRGB
+/// flag so it samples as bright as before.
 fn output_format(input: Format, img: &Image, role: &str) -> (Format, Option<String>) {
+    let (f, note) = output_format_plain(input, img, role);
+    (f.with_srgb(input.is_srgb()), note)
+}
+
+fn output_format_plain(input: Format, img: &Image, role: &str) -> (Format, Option<String>) {
     let alpha = img.pixels().any(|p| p[3] < 255);
     let f = match input {
         Format::Bc1 | Format::Bc1Srgb if !alpha => Format::Bc1,
@@ -201,7 +208,41 @@ pub fn one(src: &DataSource, path: &str, out: &Path, opts: &Options) -> Row {
         ..Default::default()
     };
     let res = (|| -> Result<()> {
-        let d = Dds::parse(&src.read(path)?)?;
+        let (bytes, from_mod) = crate::vfs::read_mod_first(out, src, path)?;
+        let d = Dds::parse(&bytes)?;
+        if from_mod {
+            // Written by an earlier step (lightfix) or an earlier run.
+            // Nothing to compare with: upscaling again could double it.
+            let orig = match src.read(path) {
+                Err(_) => {
+                    row.method = "skipped".into();
+                    row.notes.push(
+                        "only the mod folder has this texture, so it can't be told whether it \
+                         is already upscaled (move it out of the mod folder to upscale it)"
+                            .into(),
+                    );
+                    return Ok(());
+                }
+                Ok(b) => match Dds::parse(&b) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        row.method = "skipped".into();
+                        row.notes.push(format!(
+                            "the original doesn't parse ({e}), so it can't be told whether the \
+                             mod folder's copy is already upscaled"
+                        ));
+                        return Ok(());
+                    }
+                },
+            };
+            if d.info.width > orig.info.width || d.info.height > orig.info.height {
+                row.method = "skipped".into();
+                row.notes
+                    .push("already upscaled in the mod folder (delete it there to redo)".into());
+                return Ok(());
+            }
+            row.notes.push("started from the mod folder's copy".into());
+        }
         if d.info.cubemap || d.info.depth > 1 || d.info.array_size > 1 {
             row.method = "skipped".into();
             row.notes.push("cubemap, volume or array".into());
@@ -256,10 +297,7 @@ pub fn one(src: &DataSource, path: &str, out: &Path, opts: &Options) -> Row {
             _ => MipFilter::Linear,
         };
         let bytes = Dds::encode(&up, f, filter, true)?;
-        let p = out.join(path);
-        std::fs::create_dir_all(p.parent().context("no folder")?)?;
-        std::fs::write(&p, bytes)?;
-        Ok(())
+        crate::vfs::write_atomic(out, path, &bytes)
     })();
     if let Err(e) = res {
         row.method = "failed".into();
@@ -290,15 +328,28 @@ pub fn read_list(p: &Path) -> Result<Vec<String>> {
                 out.push(rec.get(pc).unwrap_or("").to_string());
             }
         }
-        Ok(out)
+        Ok(dedupe(out))
     } else {
-        Ok(std::fs::read_to_string(p)?
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .map(nnv_formats::paths::normalize)
-            .collect())
+        Ok(dedupe(
+            std::fs::read_to_string(p)?
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .map(str::to_string)
+                .collect(),
+        ))
     }
+}
+
+/// Normalized paths in first-seen order, each once: two workers on the
+/// same file would race on its output.
+fn dedupe(paths: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    paths
+        .into_iter()
+        .map(|p| nnv_formats::paths::normalize(&p))
+        .filter(|p| !p.is_empty() && seen.insert(p.clone()))
+        .collect()
 }
 
 #[cfg(test)]
@@ -310,6 +361,29 @@ mod tests {
         let p = root.join(rel);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, bytes).unwrap();
+    }
+
+    #[test]
+    fn srgb_textures_stay_srgb() {
+        let opaque = Image::filled(8, 8, [200, 100, 50, 255]);
+        let clear = Image::filled(8, 8, [200, 100, 50, 10]);
+        for (input, img, want) in [
+            (Format::Bc1Srgb, &opaque, Format::Bc1Srgb),
+            (Format::Bc1Srgb, &clear, Format::Bc3Srgb),
+            (Format::Bc7Srgb, &opaque, Format::Bc1Srgb),
+            (Format::Bc1, &opaque, Format::Bc1),
+            (Format::Rgba8Srgb, &opaque, Format::Rgba8Srgb),
+        ] {
+            let (f, _) = output_format(input, img, "diffuse");
+            assert_eq!(f, want, "{input:?}");
+            // The flag must survive into the written file.
+            let bytes = Dds::encode(img, f, MipFilter::Srgb, true).unwrap();
+            assert_eq!(Dds::parse(&bytes).unwrap().info.format, want);
+        }
+        assert_eq!(
+            output_format(Format::Bc7Srgb, &opaque, "normal").0,
+            Format::Bc5
+        );
     }
 
     #[test]
@@ -432,6 +506,48 @@ mod tests {
                 .next()
                 .is_none(),
             "scratch PNGs removed"
+        );
+    }
+
+    #[test]
+    fn mod_only_copies_are_left_alone_and_lists_are_deduplicated() {
+        let dir = tempdir();
+        let game = dir.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        let out = dir.join("out");
+        let bytes = Dds::encode(
+            &Image::filled(32, 32, [90, 90, 90, 255]),
+            Format::Bc1,
+            MipFilter::Srgb,
+            true,
+        )
+        .unwrap();
+        put(&out, "textures/new/only_d.dds", &bytes);
+        let src = DataSource::open("t", &game, true).unwrap();
+        let opts = Options {
+            scale: 2,
+            max_edge: 4096,
+            external: None,
+            work: dir.join("work"),
+        };
+        let r = one(&src, "textures/new/only_d.dds", &out, &opts);
+        assert_eq!(r.method, "skipped", "{r:?}");
+        assert!(r.notes[0].contains("only the mod folder"), "{r:?}");
+        assert_eq!(
+            std::fs::read(out.join("textures/new/only_d.dds")).unwrap(),
+            bytes,
+            "left as it was"
+        );
+
+        let list = dir.join("list.txt");
+        std::fs::write(
+            &list,
+            "Textures\\A\\B_d.dds\n# note\ntextures/a/b_d.dds\n\ntextures/a/c_d.dds\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_list(&list).unwrap(),
+            ["textures/a/b_d.dds", "textures/a/c_d.dds"]
         );
     }
 }

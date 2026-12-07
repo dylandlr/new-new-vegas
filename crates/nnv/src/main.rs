@@ -10,7 +10,11 @@ mod inventory;
 mod lightfix;
 mod matcher;
 mod profile;
+mod review;
 mod selftest;
+mod subdivide;
+mod tangents;
+mod testcell;
 #[cfg(test)]
 mod testutil;
 mod upscale;
@@ -19,7 +23,7 @@ mod vfs;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use nnv_formats::bgsm::Material;
-use nnv_formats::{ba2, bsa, dds, esp, nif, paths};
+use nnv_formats::{ba2, bsa, dds, esp, geometry, nif, paths};
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -89,6 +93,116 @@ enum Cmd {
     /// Enlarge low-resolution textures: an AI upscaler for colour maps,
     /// bicubic for normal and other data maps. Writes to the override mod.
     Upscale(UpscaleArgs),
+    /// Add polygons to meshes that got no replacement: curved subdivision of
+    /// smooth Fallout 4 static shapes. Writes to the override mod.
+    Subdivide(SubdivideArgs),
+    /// Rebuild missing, zero, swapped or flipped tangent frames (the cause
+    /// of wrong normal-map lighting on converted meshes). Writes to the
+    /// override mod.
+    Tangents(TangentsArgs),
+    /// Write a test plugin with one interior cell (coc NNVTestCell) that
+    /// shows every mesh in the mod folder next to Fallout 34's original.
+    Testcell(TestcellArgs),
+    /// Merge a language model's answers to review.jsonl into matches.csv.
+    Review(ReviewArgs),
+}
+
+#[derive(Args)]
+struct ReviewArgs {
+    /// `matches.csv` from `nnv match` (hand edits are kept).
+    #[arg(long)]
+    matches: PathBuf,
+    /// One JSON object per line: {"asset": ..., "answer": <candidate path or "none">, "why": ...}.
+    #[arg(long)]
+    answers: PathBuf,
+    /// `matches.jsonl` with the candidates (default: next to matches.csv).
+    #[arg(long)]
+    jsonl: Option<PathBuf>,
+    /// Output table (default: matches-reviewed.csv next to matches.csv).
+    #[arg(long)]
+    out: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct TestcellArgs {
+    /// Data folder holding the originals (Fallout 34 output).
+    #[arg(long)]
+    data: PathBuf,
+    /// The override mod folder whose meshes to show.
+    #[arg(long = "mod")]
+    mod_dir: PathBuf,
+    /// Where to write NNVTestCell.esp and the copies of the originals
+    /// (meshes\nnvtest\original\...). Install it like a mod, after the
+    /// override mod.
+    #[arg(long)]
+    out: PathBuf,
+    /// Show at most this many meshes (sorted by path).
+    #[arg(long, default_value_t = 200)]
+    max: usize,
+    /// Only meshes whose path contains this text.
+    #[arg(long)]
+    filter: Option<String>,
+}
+
+#[derive(Args)]
+struct TangentsArgs {
+    /// Data folder holding the meshes (Fallout 34 output).
+    #[arg(long)]
+    data: PathBuf,
+    /// Meshes to check: a text list, or any CSV with a `path` column
+    /// (inventory.csv works). Default: every mesh in --data except
+    /// precombined ones.
+    #[arg(long)]
+    list: Option<PathBuf>,
+    /// The override mod folder. A mesh an earlier step wrote there is
+    /// checked in place of Fallout 34's.
+    #[arg(long)]
+    out: PathBuf,
+    /// A vertex is off when its tangent or bitangent is more than this many
+    /// degrees from the direction its UVs give.
+    #[arg(long, default_value_t = 45.0)]
+    max_angle: f32,
+    /// Rebuild a shape when more than this share of its vertices are off.
+    #[arg(long, default_value_t = 0.05)]
+    max_share: f32,
+    /// Also add tangent data to shapes that have UVs and normals but none.
+    #[arg(long)]
+    add_missing: bool,
+    /// Report file.
+    #[arg(long, default_value = "tangents-report.csv")]
+    report: PathBuf,
+}
+
+#[derive(Args)]
+struct SubdivideArgs {
+    /// Data folder holding the meshes (Fallout 34 output).
+    #[arg(long)]
+    data: PathBuf,
+    /// Text file of mesh paths, or a reviewed `matches.csv` (its `upscale` rows).
+    #[arg(long)]
+    list: PathBuf,
+    /// The override mod folder.
+    #[arg(long)]
+    out: PathBuf,
+    /// Levels; each one multiplies the triangle count by 4.
+    #[arg(long, default_value_t = 1)]
+    levels: u32,
+    /// Leave shapes with more triangles than this alone.
+    #[arg(long, default_value_t = 20_000)]
+    max_triangles: usize,
+    /// Skip shapes whose edges would move less than this fraction of their size.
+    #[arg(long, default_value_t = 0.002)]
+    min_bulge: f32,
+    /// Keep edges straight where the normals at their ends differ by more
+    /// than this many degrees (stops boxes with smoothed corners puffing up).
+    #[arg(long, default_value_t = 40.0)]
+    max_angle: f32,
+    /// Also subdivide skinned meshes (armour, bodies, creatures).
+    #[arg(long)]
+    include_skinned: bool,
+    /// Report file.
+    #[arg(long, default_value = "subdivide-report.csv")]
+    report: PathBuf,
 }
 
 #[derive(Args)]
@@ -448,6 +562,24 @@ fn main() -> Result<()> {
         Cmd::Selftest(a) => selftest_cmd(a),
         Cmd::Apply(a) => apply_cmd(a),
         Cmd::Upscale(a) => upscale_cmd(a),
+        Cmd::Subdivide(a) => subdivide_cmd(a),
+        Cmd::Tangents(a) => tangents_cmd(a),
+        Cmd::Testcell(a) => testcell_cmd(a),
+        Cmd::Review(a) => {
+            let dir = a.matches.parent().unwrap_or(Path::new("."));
+            let jsonl = a.jsonl.unwrap_or_else(|| dir.join("matches.jsonl"));
+            let out = a.out.unwrap_or_else(|| dir.join("matches-reviewed.csv"));
+            let s = review::merge(&a.matches, &jsonl, &a.answers, &out)?;
+            eprintln!(
+                "{} agreed, {} changed, {} rejected (not a candidate), {} for unknown assets; wrote {}",
+                s.agreed,
+                s.changed,
+                s.rejected,
+                s.unknown,
+                out.display()
+            );
+            Ok(())
+        }
     }
 }
 
@@ -456,12 +588,11 @@ fn print_json<T: serde::Serialize + ?Sized>(v: &T) -> Result<()> {
     Ok(())
 }
 
+/// Write a file under the mod folder. It is written to a temporary name and
+/// renamed into place, so a step reading the mod folder's copy never sees
+/// half a file.
 fn write_out(root: &Path, rel: &str, bytes: &[u8]) -> Result<()> {
-    let p = root.join(rel);
-    if let Some(d) = p.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    std::fs::write(&p, bytes).with_context(|| format!("writing {}", p.display()))
+    vfs::write_atomic(root, rel, bytes)
 }
 
 fn ba2_cmd(c: Ba2Cmd) -> Result<()> {
@@ -708,9 +839,10 @@ fn load_plugins(list: &[PathBuf]) -> Result<Vec<esp::Plugin>> {
         let plugin = esp::Plugin::parse(&name, &bytes)
             .with_context(|| format!("parsing {}", p.display()))?;
         eprintln!(
-            "{name}: {} models, {} placed objects",
+            "{name}: {} models, {} placed objects, {} cells with precombined meshes",
             plugin.objects.len(),
-            plugin.placements.len()
+            plugin.placements.len(),
+            plugin.combined_cells
         );
         out.push(plugin);
     }
@@ -785,9 +917,21 @@ fn inventory_cmd(a: InventoryArgs) -> Result<()> {
     w.flush()?;
     std::fs::write(
         a.out.join("summary.md"),
-        inventory::report_markdown(&src.label, &assets, a.top),
+        inventory::report_markdown(
+            &src.label,
+            &assets,
+            a.top,
+            inventory::precombined_files(&src),
+        ),
     )?;
     eprintln!("{} assets written to {}", assets.len(), a.out.display());
+    let hidden = assets
+        .iter()
+        .filter(|x| x.issues.iter().any(|i| i.starts_with("precombined:")))
+        .count();
+    if hidden > 0 {
+        eprintln!("warning: {hidden} meshes are placed inside precombined meshes; see summary.md");
+    }
     Ok(())
 }
 
@@ -1003,14 +1147,25 @@ fn lightfix_cmd(a: LightfixArgs) -> Result<()> {
         .keys()
         .filter(|k| k.ends_with(".bgsm") && filter.as_ref().is_none_or(|f| k.contains(f.as_str())))
         .collect();
+    let started = std::time::SystemTime::now();
     let read_tex = |p: &str, edge: u32| -> Option<(String, Vec<u8>, dds::Image)> {
         if p.trim().is_empty() {
             return None;
         }
         let c = paths::under_root(p, "textures");
-        let bytes = std::iter::once(&src)
-            .chain(fallbacks.iter())
-            .find_map(|s| s.read(&c).ok())?;
+        // With --apply, a texture an earlier run rewrote is read back from
+        // the mod folder, so running again does not scale it twice. One this
+        // run rewrote (several materials can share a diffuse) is not.
+        let bytes = a
+            .apply
+            .as_ref()
+            .and_then(|out| vfs::read_mod_first_older(out, &src, &c, Some(started)).ok())
+            .map(|(b, _)| b)
+            .or_else(|| {
+                std::iter::once(&src)
+                    .chain(fallbacks.iter())
+                    .find_map(|s| s.read(&c).ok())
+            })?;
         let img = profile::sample(&bytes, edge)?;
         Some((c, bytes, img))
     };
@@ -1019,7 +1174,11 @@ fn lightfix_cmd(a: LightfixArgs) -> Result<()> {
         .par_iter()
         .map(|path| {
             let res: Result<serde_json::Value> = (|| {
-                let Material::Bgsm(m) = Material::parse(&src.read(path)?)? else { unreachable!() };
+                let bytes = match &a.apply {
+                    Some(out) => vfs::read_mod_first(out, &src, path)?.0,
+                    None => src.read(path)?,
+                };
+                let Material::Bgsm(m) = Material::parse(&bytes)? else { unreachable!() };
                 if m.base.version != 2 {
                     return Ok(serde_json::json!({"material": path, "skipped": format!("version {}", m.base.version)}));
                 }
@@ -1046,7 +1205,8 @@ fn lightfix_cmd(a: LightfixArgs) -> Result<()> {
                             dds::Format::Bc1 | dds::Format::Bc1Srgb => dds::Format::Bc1,
                             _ if img.pixels().any(|p| p[3] < 255) => dds::Format::Bc3,
                             _ => dds::Format::Bc1,
-                        };
+                        }
+                        .with_srgb(dd.info.format.is_srgb());
                         write_out(out, dp, &dds::Dds::encode(&img, f, dds::MipFilter::Srgb, true)?)?;
                         written.push(dp.clone());
                     }
@@ -1173,7 +1333,11 @@ fn apply_cmd(a: ApplyArgs) -> Result<()> {
     Ok(())
 }
 
+/// A texture sample for judging a mesh's inline shader: with `out` (the
+/// mod folder, under --apply), a copy an earlier step rewrote there, which
+/// is what the game will show.
 fn read_sample(
+    out: Option<&Path>,
     src: &DataSource,
     fallbacks: &[DataSource],
     p: &str,
@@ -1183,9 +1347,14 @@ fn read_sample(
         return None;
     }
     let c = paths::under_root(p, "textures");
-    let bytes = std::iter::once(src)
-        .chain(fallbacks.iter())
-        .find_map(|s| s.read(&c).ok())?;
+    let bytes = out
+        .and_then(|o| vfs::read_mod_first(o, src, &c).ok())
+        .map(|(b, _)| b)
+        .or_else(|| {
+            std::iter::once(src)
+                .chain(fallbacks.iter())
+                .find_map(|s| s.read(&c).ok())
+        })?;
     profile::sample(&bytes, edge)
 }
 
@@ -1208,7 +1377,11 @@ fn lightfix_meshes(
         .par_iter()
         .map(|path| {
             let res: Result<Vec<serde_json::Value>> = (|| {
-                let mut n = nif::Nif::parse(&src.read(path)?)?;
+                let bytes = match &a.apply {
+                    Some(out) => vfs::read_mod_first(out, src, path)?.0,
+                    None => src.read(path)?,
+                };
+                let mut n = nif::Nif::parse(&bytes)?;
                 if n.bs_version() != 130 {
                     return Ok(Vec::new());
                 }
@@ -1228,9 +1401,9 @@ fn lightfix_meshes(
                     let m = lightfix::shader_as_material(&s, maps);
                     let class_path = maps.0.map(|d| paths::under_root(d, "textures")).unwrap_or_else(|| (*path).clone());
                     let class = classify::material_class(&class_path).0;
-                    let d = read_sample(src, fallbacks, &m.diffuse_texture, 256);
-                    let sp = read_sample(src, fallbacks, &m.smooth_spec_texture, 256);
-                    let nm = read_sample(src, fallbacks, &m.normal_texture, 256);
+                    let d = read_sample(a.apply.as_deref(), src, fallbacks, &m.diffuse_texture, 256);
+                    let sp = read_sample(a.apply.as_deref(), src, fallbacks, &m.smooth_spec_texture, 256);
+                    let nm = read_sample(a.apply.as_deref(), src, fallbacks, &m.normal_texture, 256);
                     let asmt = lightfix::assess(&m, d.as_ref(), sp.as_ref(), nm.as_ref(), class, prof, opts);
                     let (patch, notes) = lightfix::fix_to_patch(&asmt.fix);
                     let do_patch = a.apply.is_some() && patch != shader::Patch::default();
@@ -1321,5 +1494,474 @@ fn upscale_cmd(a: UpscaleArgs) -> Result<()> {
     }
     w.flush()?;
     eprintln!("{counts:?}; report in {}", a.report.display());
+    Ok(())
+}
+
+/// Mesh paths from a text list, or the `upscale` rows of a matches.csv.
+fn subdivide_list(p: &Path) -> Result<Vec<String>> {
+    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv")) {
+        let mut r = csv::Reader::from_path(p)?;
+        let h = r.headers()?.clone();
+        let col = |n: &str| h.iter().position(|x| x == n);
+        let (Some(dc), Some(pc)) = (col("decision"), col("path")) else {
+            bail!("{} lacks decision/path columns", p.display());
+        };
+        let mut out = Vec::new();
+        for rec in r.records() {
+            let rec = rec?;
+            if rec.get(dc) == Some("upscale") {
+                out.push(paths::normalize(rec.get(pc).unwrap_or("")));
+            }
+        }
+        Ok(out)
+    } else {
+        Ok(read_lines(p)?
+            .iter()
+            .map(|l| paths::under_root(l, "meshes"))
+            .collect())
+    }
+}
+
+/// Vertex bounding box over the readable shapes of a FO4 mesh (shape-local
+/// positions; node transforms are not applied).
+fn mesh_bounds(n: &nif::Nif) -> Option<([f32; 3], [f32; 3])> {
+    if n.bs_version() != 130 {
+        return None;
+    }
+    let mut lo = [f32::MAX; 3];
+    let mut hi = [f32::MIN; 3];
+    for (_, s) in geometry::shapes(n) {
+        let Ok(s) = s else { continue };
+        for v in s.vertices {
+            for k in 0..3 {
+                lo[k] = lo[k].min(v.position[k]);
+                hi[k] = hi[k].max(v.position[k]);
+            }
+        }
+    }
+    (lo[0] <= hi[0]).then_some((lo, hi))
+}
+
+fn testcell_cmd(a: TestcellArgs) -> Result<()> {
+    let src = open_source(&a.data, None, "fo34", true)?;
+    let modded = open_source(&a.mod_dir, None, "mod", true)?;
+    let filter = a.filter.as_ref().map(|f| paths::normalize(f));
+    let mut list: Vec<&String> = modded
+        .files
+        .keys()
+        .filter(|k| k.ends_with(".nif") && !k.starts_with("meshes/nnvtest/"))
+        .filter(|k| filter.as_ref().is_none_or(|f| k.contains(f.as_str())))
+        .collect();
+    list.sort();
+    let mut pairs = Vec::new();
+    let mut rows = Vec::new();
+    let mut skipped = Vec::new();
+    for p in list {
+        if pairs.len() >= a.max {
+            skipped.push((p.clone(), format!("over --max {}", a.max)));
+            continue;
+        }
+        let n = match modded.read(p).and_then(|b| Ok(nif::Nif::parse(&b)?)) {
+            Ok(n) if n.bs_version() == 130 => n,
+            Ok(n) => {
+                skipped.push((
+                    p.clone(),
+                    format!("not a Fallout 4 mesh (stream {})", n.bs_version()),
+                ));
+                continue;
+            }
+            Err(e) => {
+                skipped.push((p.clone(), format!("{e:#}")));
+                continue;
+            }
+        };
+        // A skinned mesh placed as a static has no skeleton to follow, so
+        // what it would show is not a fair test: wear it instead.
+        if geometry::shapes(&n)
+            .iter()
+            .any(|(_, s)| s.as_ref().is_ok_and(|s| s.is_skinned()))
+        {
+            skipped.push((p.clone(), "skinned: check it by wearing it".into()));
+            continue;
+        }
+        let Some((min, max)) = mesh_bounds(&n) else {
+            skipped.push((p.clone(), "no readable vertex data".into()));
+            continue;
+        };
+        let rel = p.strip_prefix("meshes/").unwrap_or(p);
+        if let Err(e) = nnv_formats::plugin_write::zstring(&paths::to_game(rel)) {
+            skipped.push((p.clone(), format!("path cannot go in a plugin: {e}")));
+            continue;
+        }
+        // Why the row has no original, or why its shift is unknown.
+        let mut orig_note: Option<String> = None;
+        let before = match src.read(p) {
+            Ok(orig) => match nif::Nif::parse(&orig) {
+                // Fallout 4 cannot show older meshes; placing one could
+                // crash it, so only FO4-format originals are copied.
+                Ok(o) if o.bs_version() == 130 => {
+                    let copy = format!("meshes/nnvtest/original/{rel}");
+                    write_out(&a.out, &copy, &orig)?;
+                    let (omin, omax) = mesh_bounds(&o).unwrap_or_else(|| {
+                        // Placed like the changed mesh; its shift is unknown.
+                        orig_note = Some("original's vertex data unreadable: shift unknown".into());
+                        (min, max)
+                    });
+                    Some(testcell::Item {
+                        model: paths::to_game(copy.strip_prefix("meshes/").unwrap_or(&copy)),
+                        min: omin,
+                        max: omax,
+                    })
+                }
+                Ok(o) => {
+                    orig_note = Some(format!(
+                        "original is not a Fallout 4 mesh (stream {}), not shown",
+                        o.bs_version()
+                    ));
+                    None
+                }
+                Err(e) => {
+                    orig_note = Some(format!("original unreadable: {e:#}"));
+                    None
+                }
+            },
+            Err(_) => {
+                orig_note = Some("no original in --data".into());
+                None
+            }
+        };
+        rows.push((p.clone(), orig_note));
+        pairs.push(testcell::Pair {
+            after: testcell::Item {
+                model: paths::to_game(rel),
+                min,
+                max,
+            },
+            before,
+        });
+    }
+    let (bytes, placed) = testcell::build(&pairs)?;
+    write_out(&a.out, testcell::PLUGIN, &bytes)?;
+    let mut w = csv::Writer::from_path(a.out.join("nnvtest-index.csv"))?;
+    w.write_record([
+        "row",
+        "path",
+        "original_x",
+        "changed_x",
+        "y",
+        "bottom_shift",
+        "note",
+    ])?;
+    let mut shifted = 0;
+    for (((p, orig_note), pl), pair) in rows.iter().zip(&placed).zip(&pairs) {
+        // How much higher the changed mesh's lowest point sits than the
+        // original's, relative to the origin both are placed by.
+        let (shift, note) = match (&pair.before, orig_note) {
+            (_, Some(n)) => (String::new(), n.clone()),
+            (Some(b), None) => {
+                let shift = pair.after.min[2] - b.min[2];
+                let height = (b.max[2] - b.min[2]).max(1.0);
+                let note = if shift.abs() > (0.05 * height).max(2.0) {
+                    shifted += 1;
+                    format!(
+                        "changed mesh sits {:.0} units {} than the original: it will {} in the world",
+                        shift.abs(),
+                        if shift > 0.0 { "higher" } else { "lower" },
+                        if shift > 0.0 { "float" } else { "sink" }
+                    )
+                } else {
+                    String::new()
+                };
+                (format!("{shift:.1}"), note)
+            }
+            (None, None) => (String::new(), "no original in --data".into()),
+        };
+        w.write_record([
+            pl.row.to_string(),
+            p.clone(),
+            pl.before
+                .map(|b| format!("{:.0}", b[0]))
+                .unwrap_or_default(),
+            format!("{:.0}", pl.after[0]),
+            format!("{:.0}", pl.after[1]),
+            shift,
+            note,
+        ])?;
+    }
+    for (p, why) in &skipped {
+        w.write_record(["", p.as_str(), "", "", "", "", why.as_str()])?;
+    }
+    w.flush()?;
+    eprintln!(
+        "{} meshes placed ({} with their original, {shifted} higher or lower than it), {} skipped; wrote {} and nnvtest-index.csv to {}",
+        pairs.len(),
+        placed.iter().filter(|p| p.before.is_some()).count(),
+        skipped.len(),
+        testcell::PLUGIN,
+        a.out.display()
+    );
+    eprintln!(
+        "In game: enable {}, then in the console: coc {}, tcl (fly), tfc for a free camera.",
+        testcell::PLUGIN,
+        testcell::CELL
+    );
+    Ok(())
+}
+
+fn tangents_cmd(a: TangentsArgs) -> Result<()> {
+    use rayon::prelude::*;
+    let src = open_source(&a.data, None, "fo34", true)?;
+    let list: Vec<String> = match &a.list {
+        None => src
+            .files
+            .keys()
+            .filter(|k| k.ends_with(".nif") && !k.starts_with("meshes/precombined/"))
+            .cloned()
+            .collect(),
+        Some(p) if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv")) => {
+            let mut r = csv::Reader::from_path(p)?;
+            let h = r.headers()?.clone();
+            let Some(pc) = h.iter().position(|x| x == "path") else {
+                bail!("{} lacks a path column", p.display());
+            };
+            let mut out = BTreeSet::new();
+            for rec in r.records() {
+                let v = paths::normalize(rec?.get(pc).unwrap_or(""));
+                if v.ends_with(".nif") {
+                    out.insert(v);
+                }
+            }
+            out.into_iter().collect()
+        }
+        Some(p) => read_lines(p)?
+            .iter()
+            .map(|l| paths::under_root(l, "meshes"))
+            .collect(),
+    };
+    let opts = tangents::Options {
+        max_angle: a.max_angle,
+        max_share: a.max_share,
+        add_missing: a.add_missing,
+    };
+    eprintln!("{} meshes to check", list.len());
+    let results: Vec<(String, Result<Vec<tangents::ShapeReport>>)> = list
+        .par_iter()
+        .map(|p| {
+            let r = (|| -> Result<Vec<tangents::ShapeReport>> {
+                let (bytes, _) = vfs::read_mod_first(&a.out, &src, p)?;
+                let mut nif = nif::Nif::parse(&bytes)?;
+                if nif.bs_version() != 130 {
+                    bail!("not a Fallout 4 mesh (stream {})", nif.bs_version());
+                }
+                let rep = tangents::mesh(&mut nif, &opts);
+                if rep.iter().any(|r| r.changed) {
+                    write_out(&a.out, p, &nif.to_bytes())?;
+                }
+                Ok(rep)
+            })();
+            (p.clone(), r)
+        })
+        .collect();
+    let mut w = csv::Writer::from_path(&a.report)?;
+    w.write_record([
+        "path",
+        "block",
+        "kind",
+        "vertices",
+        "measured",
+        "off",
+        "degenerate",
+        "result",
+        "fit_ours",
+        "fit_best",
+        "fit_best_share",
+        "right_handed",
+        "median_t_deg",
+        "median_b_deg",
+    ])?;
+    let (mut meshes, mut fixed, mut added, mut unreadable) = (0, 0, 0, 0);
+    for (p, r) in &results {
+        match r {
+            Err(e) => {
+                unreadable += 1;
+                w.write_record([
+                    p.as_str(),
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    &format!("{e:#}"),
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                ])?;
+            }
+            Ok(rep) => {
+                if rep.iter().any(|r| r.changed) {
+                    meshes += 1;
+                }
+                for s in rep {
+                    match (s.changed, s.result.as_str()) {
+                        (true, "fixed") => fixed += 1,
+                        (true, "added") => added += 1,
+                        _ => {}
+                    }
+                    w.write_record([
+                        p.as_str(),
+                        &s.block.to_string(),
+                        &s.kind,
+                        &s.vertices.to_string(),
+                        &s.measured.to_string(),
+                        &s.off.to_string(),
+                        &s.degenerate.to_string(),
+                        &s.result,
+                        &s.fit
+                            .as_ref()
+                            .map_or(String::new(), |f| format!("{:.3}", f.ours)),
+                        &s.fit.as_ref().map_or(String::new(), |f| f.best.clone()),
+                        &s.fit
+                            .as_ref()
+                            .map_or(String::new(), |f| format!("{:.3}", f.best_share)),
+                        &s.fit
+                            .as_ref()
+                            .map_or(String::new(), |f| format!("{:.3}", f.right_handed)),
+                        &s.fit
+                            .as_ref()
+                            .map_or(String::new(), |f| format!("{:.1}", f.median_t)),
+                        &s.fit
+                            .as_ref()
+                            .map_or(String::new(), |f| format!("{:.1}", f.median_b)),
+                    ])?;
+                }
+            }
+        }
+    }
+    w.flush()?;
+    eprintln!(
+        "{meshes} meshes written ({fixed} shapes rebuilt, {added} given tangents); \
+         {unreadable} files not checked; report in {}",
+        a.report.display()
+    );
+    Ok(())
+}
+
+fn subdivide_cmd(a: SubdivideArgs) -> Result<()> {
+    use rayon::prelude::*;
+    let src = open_source(&a.data, None, "fo34", true)?;
+    let list = subdivide_list(&a.list)?;
+    let opts = subdivide::Options {
+        levels: a.levels,
+        max_triangles: a.max_triangles,
+        min_bulge: a.min_bulge,
+        max_angle: a.max_angle,
+        include_skinned: a.include_skinned,
+    };
+    eprintln!("{} meshes to check", list.len());
+    let results: Vec<(String, Result<Vec<subdivide::ShapeReport>>)> = list
+        .par_iter()
+        .map(|p| {
+            let r = (|| -> Result<Vec<subdivide::ShapeReport>> {
+                let (bytes, from_mod) = vfs::read_mod_first(&a.out, &src, p)?;
+                let mut nif = nif::Nif::parse(&bytes)?;
+                if nif.bs_version() != 130 {
+                    bail!("not a Fallout 4 mesh (stream {})", nif.bs_version());
+                }
+                if from_mod {
+                    // An earlier step (lightfix) or an earlier run wrote it;
+                    // subdividing twice would multiply triangles by 16.
+                    let triangles = |n: &nif::Nif| -> usize {
+                        geometry::shapes(n)
+                            .iter()
+                            .filter_map(|(_, s)| s.as_ref().ok())
+                            .map(|s| s.triangles.len())
+                            .sum()
+                    };
+                    let orig = nif::Nif::parse(&src.read(p)?)?;
+                    if triangles(&nif) > triangles(&orig) {
+                        bail!("already subdivided in the mod folder (delete it there to redo)");
+                    }
+                }
+                let rep = subdivide::mesh(&mut nif, &opts);
+                if rep.iter().any(|r| r.skipped.is_none()) {
+                    write_out(&a.out, p, &nif.to_bytes())?;
+                }
+                Ok(rep)
+            })();
+            (p.clone(), r)
+        })
+        .collect();
+    let mut w = csv::Writer::from_path(&a.report)?;
+    w.write_record([
+        "path",
+        "block",
+        "kind",
+        "vertices_before",
+        "vertices_after",
+        "triangles_before",
+        "triangles_after",
+        "curved_edges",
+        "straight_edges",
+        "wide_edges",
+        "max_bulge",
+        "result",
+    ])?;
+    let (mut meshes, mut shapes, mut skipped) = (0, 0, 0);
+    for (p, r) in &results {
+        match r {
+            Err(e) => {
+                skipped += 1;
+                w.write_record([
+                    p.as_str(),
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    &format!("{e:#}"),
+                ])?;
+            }
+            Ok(rep) => {
+                if rep.iter().any(|r| r.skipped.is_none()) {
+                    meshes += 1;
+                }
+                for s in rep {
+                    if s.skipped.is_none() {
+                        shapes += 1;
+                    } else {
+                        skipped += 1;
+                    }
+                    w.write_record([
+                        p.clone(),
+                        s.block.to_string(),
+                        s.kind.clone(),
+                        s.before.0.to_string(),
+                        s.after.0.to_string(),
+                        s.before.1.to_string(),
+                        s.after.1.to_string(),
+                        s.curved_edges.to_string(),
+                        s.straight_edges.to_string(),
+                        s.wide_edges.to_string(),
+                        format!("{:.4}", s.max_bulge),
+                        s.skipped.clone().unwrap_or_else(|| "subdivided".into()),
+                    ])?;
+                }
+            }
+        }
+    }
+    w.flush()?;
+    eprintln!(
+        "{meshes} meshes written ({shapes} shapes subdivided, {skipped} shapes or files skipped); report in {}",
+        a.report.display()
+    );
     Ok(())
 }

@@ -23,7 +23,7 @@ This repository contains code only, never game files.
 | `nnv profile` | Measures Fallout 4's own materials per surface class (metal, wood, stone...): brightness, specular, gloss, environment maps. |
 | `nnv match` | Proposes a FO4, FO76 or fan-made replacement for every mesh, in the order above, and flags NCR, Legion, Strip and securitron assets with the fan-made mods to check. Writes a review table. |
 | `nnv convert76` | Converts Fallout 76 materials and textures to Fallout 4 (BGSM v20-22 to v2; `_l` + `_r` to `_s`; metal diffuse darkened) and corrects their lighting against the profile. |
-| `nnv lightfix` | Checks FO4-format materials (Fallout 34 output, ported assets) against the profile and writes fixed copies. |
+| `nnv lightfix` | Checks FO4-format materials (Fallout 34 output, ported assets) against the profile and writes fixed copies. With `--meshes`, does the same for meshes whose shaders carry their own lighting values instead of a `.bgsm`, and patches those values in the mesh. |
 | `nnv nif retarget` | Points converted meshes at the converted materials and textures. |
 | `nnv apply` | Writes the replacements you accepted in the review table into the override mod, at the Fallout 34 paths they replace. Skips skinned meshes unless asked. |
 | `nnv ba2`, `nnv bsa` | List, extract and (BA2 only) pack archives. |
@@ -53,7 +53,10 @@ Not verified yet (needs your game files; `nnv selftest` checks most of it):
 - The real game archives and the master plugins (`Fallout4.esm`,
   `FalloutNV.esm`, `Fallout3.esm`, `SeventySix.esm`) at full size.
 - What Fallout 34's output looks like: whether its meshes use `.bgsm` files
-  or shader settings inside the mesh. `lightfix` only fixes `.bgsm` files.
+  or shader settings inside the mesh. `nnv inventory` flags the second kind
+  as `inline_shader`, and `nnv lightfix --meshes` checks them. The inline
+  shader layout parses exactly on the 5 shaders of 4 real FO4 meshes;
+  `nnv selftest` checks it on many more.
 - How converted FO76 assets look in game. The conversion formulas are a
   reasoned starting point (see below), not tuned against screenshots.
 - Match quality on real names. Matching is by file and editor-ID names, so it
@@ -144,6 +147,11 @@ $work = "D:\nnv-work"
 # Lighting check of Fallout 34's own materials; fixed copies go to the mod.
 .\nnv.exe lightfix --data $fo34 --fallback $fo4 --profile "$work\fo4-profile.json" `
   --out "$work\lightfix.jsonl" --apply "$work\mod"
+# The same for meshes with lighting values inside them (inline_shader in the
+# inventory). Environment maps cannot be switched on this way; the report
+# says where one is missing.
+.\nnv.exe lightfix --meshes --data $fo34 --fallback $fo4 --profile "$work\fo4-profile.json" `
+  --out "$work\lightfix-meshes.jsonl" --apply "$work\mod"
 ```
 
 `$work\mod` is the override mod. For testing, copy its folders into the

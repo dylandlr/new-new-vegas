@@ -383,6 +383,86 @@ fn whole_pipeline_on_synthetic_data() {
             .is_file()
     );
 
+    // --- Inline shader (no .bgsm) in a mesh: lightfix --meshes patches it.
+    let inl = dir.join("inline");
+    let mut n = nnv_formats::nif::Nif::parse(&fixtures::fo4_mesh()).unwrap();
+    n.rewrite_strings(|s| {
+        s.to_ascii_lowercase()
+            .ends_with(".bgsm")
+            .then(|| "Can01:Shader".to_string())
+    });
+    let mut slot = 0;
+    n.rewrite_texture_sets(|_| {
+        slot += 1;
+        (slot == 8).then(|| "textures\\clutter\\can01_s.dds".to_string())
+    })
+    .unwrap();
+    put(&inl, "meshes/clutter/can01.nif", &n.to_bytes());
+    put(
+        &inl,
+        "textures/clutter/can01_d.dds",
+        &dds(
+            &Image::filled(64, 64, [100, 100, 100, 255]),
+            Format::Bc1,
+            MipFilter::Srgb,
+        ),
+    );
+    put(
+        &inl,
+        "textures/clutter/can01_n.dds",
+        &dds(
+            &Image::filled(64, 64, [128, 128, 255, 255]),
+            Format::Bc5,
+            MipFilter::Normal,
+        ),
+    );
+    put(
+        &inl,
+        "textures/clutter/can01_s.dds",
+        &dds(
+            &Image::filled(64, 64, [51, 160, 0, 255]),
+            Format::Bc5,
+            MipFilter::Linear,
+        ),
+    );
+    let lfm = dir.join("lightfix-meshes.jsonl");
+    let patched = dir.join("patched");
+    nnv(&[
+        &"lightfix",
+        &"--meshes",
+        &"--data",
+        &inl,
+        &"--profile",
+        &prof,
+        &"--out",
+        &lfm,
+        &"--apply",
+        &patched,
+    ]);
+    let row: serde_json::Value = serde_json::from_str(
+        std::fs::read_to_string(&lfm)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(row["patched"], true, "{row}");
+    let after: serde_json::Value = serde_json::from_str(&nnv(&[
+        &"nif",
+        &"info",
+        &patched.join("meshes/clutter/can01.nif"),
+    ]))
+    .unwrap();
+    assert_eq!(after["blocks"], 4, "{after}");
+    let inv2 = dir.join("inventory2");
+    nnv(&[&"inventory", &"--data", &inl, &"--out", &inv2]);
+    assert!(
+        std::fs::read_to_string(inv2.join("inventory.csv"))
+            .unwrap()
+            .contains("inline_shader:1")
+    );
+
     // --- Selftest over the synthetic FO4 folder.
     let st = dir.join("selftest.md");
     nnv(&[&"selftest", &"--fo4", &fo4, &"--out", &st]);

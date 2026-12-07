@@ -11,6 +11,7 @@
 use crate::profile::{self, ClassProfile, Measured, Profile};
 use nnv_formats::bgsm::Bgsm;
 use nnv_formats::dds::Image;
+use nnv_formats::shader::{self, Fo4LightingShader};
 use serde::Serialize;
 
 /// Settings.
@@ -219,6 +220,49 @@ pub fn apply(m: &mut Bgsm, fix: &Fix) {
     }
 }
 
+/// View an inline mesh shader as a material so the same checks apply.
+/// `maps` are the diffuse, normal and smooth/spec paths of its texture set.
+pub fn shader_as_material(
+    s: &Fo4LightingShader,
+    maps: (Option<&str>, Option<&str>, Option<&str>),
+) -> Bgsm {
+    let mut m = Bgsm::new(2);
+    m.diffuse_texture = maps.0.unwrap_or("").to_string();
+    m.normal_texture = maps.1.unwrap_or("").to_string();
+    m.smooth_spec_texture = maps.2.unwrap_or("").to_string();
+    m.specular_enabled = s.specular_on();
+    m.specular_mult = s.specular_strength;
+    m.specular_color = s.specular_color;
+    m.smoothness = s.smoothness;
+    m.base.environment_mapping =
+        s.shader_type == 1 || s.flags1 & shader::flags1::ENVIRONMENT_MAPPING != 0;
+    m
+}
+
+/// The in-place part of a fix for an inline shader. Turning on environment
+/// mapping needs a different shader type and a longer block, so it is
+/// reported, not patched; so is a diffuse rescale.
+pub fn fix_to_patch(fix: &Fix) -> (shader::Patch, Vec<String>) {
+    let mut notes = Vec::new();
+    if fix.envmap.is_some() {
+        notes.push(
+            "envmap not patched: needs shader type 1; set it in NifSkope or use a .bgsm".into(),
+        );
+    }
+    if fix.diffuse_scale.is_some() {
+        notes.push("diffuse brightness is in the texture; use --rewrite-textures".into());
+    }
+    (
+        shader::Patch {
+            smoothness: fix.smoothness,
+            specular_strength: fix.specular_mult,
+            specular_color: None,
+            specular_on: false,
+        },
+        notes,
+    )
+}
+
 /// Scale the colour of an sRGB image in linear light, keeping alpha.
 pub fn scale_diffuse(img: &mut Image, scale: f32) {
     use nnv_formats::dds::{linear_to_srgb, srgb_to_linear};
@@ -325,6 +369,37 @@ mod tests {
         let mut d2 = d.clone();
         scale_diffuse(&mut d2, ds);
         assert!((profile::linear_luma(&d2) - 0.20).abs() < 0.01);
+    }
+
+    #[test]
+    fn inline_shader_fix_patches_the_mesh() {
+        let mut nif = nnv_formats::nif::Nif::parse(&nnv_formats::fixtures::fo4_mesh()).unwrap();
+        let sh = shader::parse_fo4(&nif, 2).unwrap();
+        let ts = shader::texture_set(&nif, sh.texture_set).unwrap();
+        let m = shader_as_material(&sh, shader::main_maps(&ts));
+        assert_eq!(m.diffuse_texture, "textures\\clutter\\can01_d.dds");
+        assert_eq!(m.smoothness, 0.8);
+        let d = Image::filled(8, 8, [100, 100, 100, 255]);
+        let s = Image::filled(8, 8, [51, 255, 0, 255]); // spec 0.2: too dull for the band
+        let a = assess(
+            &m,
+            Some(&d),
+            Some(&s),
+            None,
+            "metal",
+            &metal_profile(),
+            &FixOptions::default(),
+        );
+        let (patch, notes) = fix_to_patch(&a.fix);
+        assert!(notes.iter().any(|n| n.starts_with("envmap not patched")));
+        assert!(
+            (patch.specular_strength.unwrap() - 2.0).abs() < 0.02,
+            "{a:?}"
+        );
+        shader::patch_fo4(&mut nif, 2, &patch).unwrap();
+        let after =
+            shader::parse_fo4(&nnv_formats::nif::Nif::parse(&nif.to_bytes()).unwrap(), 2).unwrap();
+        assert!((after.specular_strength - 2.0).abs() < 0.02);
     }
 
     #[test]

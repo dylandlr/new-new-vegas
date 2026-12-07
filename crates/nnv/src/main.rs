@@ -329,6 +329,10 @@ struct LightfixArgs {
     /// With --apply, also write rescaled diffuse textures.
     #[arg(long)]
     rewrite_textures: bool,
+    /// Check the lighting values inside FO4 meshes whose shaders use no
+    /// material file, instead of `.bgsm` files. --apply patches the meshes.
+    #[arg(long)]
+    meshes: bool,
     /// Report file (JSON lines).
     #[arg(long)]
     out: PathBuf,
@@ -912,6 +916,9 @@ fn lightfix_cmd(a: LightfixArgs) -> Result<()> {
     let prof = read_profile(&a.profile)?;
     let opts = lightfix::FixOptions::default();
     let filter = a.filter.as_ref().map(|f| f.to_ascii_lowercase());
+    if a.meshes {
+        return lightfix_meshes(&a, &src, &fallbacks, &prof, &opts, filter.as_deref());
+    }
     let mats: Vec<&String> = src
         .files
         .keys()
@@ -1084,5 +1091,101 @@ fn apply_cmd(a: ApplyArgs) -> Result<()> {
     }
     w.flush()?;
     eprintln!("{counts:?}; report in {}", a.report.display());
+    Ok(())
+}
+
+fn read_sample(
+    src: &DataSource,
+    fallbacks: &[DataSource],
+    p: &str,
+    edge: u32,
+) -> Option<dds::Image> {
+    if p.trim().is_empty() {
+        return None;
+    }
+    let c = paths::under_root(p, "textures");
+    let bytes = std::iter::once(src)
+        .chain(fallbacks.iter())
+        .find_map(|s| s.read(&c).ok())?;
+    profile::sample(&bytes, edge)
+}
+
+fn lightfix_meshes(
+    a: &LightfixArgs,
+    src: &DataSource,
+    fallbacks: &[DataSource],
+    prof: &profile::Profile,
+    opts: &lightfix::FixOptions,
+    filter: Option<&str>,
+) -> Result<()> {
+    use nnv_formats::shader;
+    use rayon::prelude::*;
+    let meshes: Vec<&String> = src
+        .files
+        .keys()
+        .filter(|k| k.ends_with(".nif") && filter.is_none_or(|f| k.contains(f)))
+        .collect();
+    let results: Vec<Vec<serde_json::Value>> = meshes
+        .par_iter()
+        .map(|path| {
+            let res: Result<Vec<serde_json::Value>> = (|| {
+                let mut n = nif::Nif::parse(&src.read(path)?)?;
+                if n.bs_version() != 130 {
+                    return Ok(Vec::new());
+                }
+                let mut rows = Vec::new();
+                let mut changed = false;
+                for (i, r) in shader::fo4_shaders(&n) {
+                    let s = match r {
+                        Ok(s) if !s.uses_material_file() => s,
+                        Ok(_) => continue,
+                        Err(e) => {
+                            rows.push(serde_json::json!({"mesh": path, "block": i, "error": format!("{e:#}")}));
+                            continue;
+                        }
+                    };
+                    let ts = shader::texture_set(&n, s.texture_set).unwrap_or_default();
+                    let maps = shader::main_maps(&ts);
+                    let m = lightfix::shader_as_material(&s, maps);
+                    let class_path = maps.0.map(|d| paths::under_root(d, "textures")).unwrap_or_else(|| (*path).clone());
+                    let class = classify::material_class(&class_path).0;
+                    let d = read_sample(src, fallbacks, &m.diffuse_texture, 256);
+                    let sp = read_sample(src, fallbacks, &m.smooth_spec_texture, 256);
+                    let nm = read_sample(src, fallbacks, &m.normal_texture, 256);
+                    let asmt = lightfix::assess(&m, d.as_ref(), sp.as_ref(), nm.as_ref(), class, prof, opts);
+                    let (patch, notes) = lightfix::fix_to_patch(&asmt.fix);
+                    let do_patch = a.apply.is_some() && patch != shader::Patch::default();
+                    if do_patch {
+                        shader::patch_fo4(&mut n, i, &patch)?;
+                        changed = true;
+                    }
+                    rows.push(serde_json::json!({"mesh": path, "block": i, "shader": s, "assessment": asmt, "patched": do_patch, "notes": notes}));
+                }
+                if changed && let Some(out) = &a.apply {
+                    write_out(out, path, &n.to_bytes())?;
+                }
+                Ok(rows)
+            })();
+            res.unwrap_or_else(|e| vec![serde_json::json!({"mesh": path, "error": format!("{e:#}")})])
+        })
+        .collect();
+    if let Some(d) = a.out.parent() {
+        std::fs::create_dir_all(d).ok();
+    }
+    let mut jl = std::io::BufWriter::new(std::fs::File::create(&a.out)?);
+    let (mut shaders, mut patched) = (0, 0);
+    for r in results.iter().flatten() {
+        shaders += 1;
+        if r.get("patched").and_then(|p| p.as_bool()) == Some(true) {
+            patched += 1;
+        }
+        serde_json::to_writer(&mut jl, r)?;
+        jl.write_all(b"\n")?;
+    }
+    jl.flush()?;
+    eprintln!(
+        "{} meshes scanned, {shaders} inline shaders checked, {patched} patched",
+        meshes.len()
+    );
     Ok(())
 }

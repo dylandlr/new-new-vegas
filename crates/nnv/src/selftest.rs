@@ -6,7 +6,7 @@
 
 use crate::vfs::{DataSource, Location};
 use nnv_formats::bgsm::Material;
-use nnv_formats::{dds, esp, nif};
+use nnv_formats::{dds, esp, nif, shader};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -70,11 +70,12 @@ fn where_from(src: &DataSource, p: &str) -> String {
     }
 }
 
-fn check_nifs(src: &DataSource, paths: &[&String]) -> (Check, Check) {
-    let parts: Vec<(Check, Check)> = paths
+fn check_nifs(src: &DataSource, paths: &[&String]) -> (Check, Check, Check) {
+    let parts: Vec<(Check, Check, Check)> = paths
         .par_iter()
         .map(|p| {
-            let (mut parse, mut trip) = (Check::default(), Check::default());
+            let (mut parse, mut trip, mut shade) =
+                (Check::default(), Check::default(), Check::default());
             match src.read(p).and_then(|b| {
                 let n = nif::Nif::parse(&b)?;
                 Ok((n, b))
@@ -94,18 +95,41 @@ fn check_nifs(src: &DataSource, paths: &[&String]) -> (Check, Check) {
                     } else {
                         trip.bad(format!("{p} [{}]", where_from(src, p)));
                     }
+                    if n.bs_version() == 130 {
+                        for (i, r) in shader::fo4_shaders(&n) {
+                            match r {
+                                Ok(s) if s.shader_type <= 1 && s.trailing != 0 => {
+                                    shade.bad(format!(
+                                        "{p} block {i}: {} bytes left after type {} fields",
+                                        s.trailing, s.shader_type
+                                    ))
+                                }
+                                Ok(s) => {
+                                    shade.ok();
+                                    shade.note(if s.uses_material_file() {
+                                        "uses material file"
+                                    } else {
+                                        "inline values"
+                                    });
+                                    shade.note(format!("shader type {}", s.shader_type));
+                                }
+                                Err(e) => shade.bad(format!("{p} block {i}: {e:#}")),
+                            }
+                        }
+                    }
                 }
                 Err(e) => parse.bad(format!("{p} [{}]: {e:#}", where_from(src, p))),
             }
-            (parse, trip)
+            (parse, trip, shade)
         })
         .collect();
-    let (mut a, mut b) = (Check::default(), Check::default());
-    for (x, y) in parts {
+    let (mut a, mut b, mut c) = (Check::default(), Check::default(), Check::default());
+    for (x, y, z) in parts {
         a.merge(x);
         b.merge(y);
+        c.merge(z);
     }
-    (a, b)
+    (a, b, c)
 }
 
 fn check_materials(src: &DataSource, paths: &[&String]) -> (Check, Check) {
@@ -270,9 +294,10 @@ pub fn run_one(label: &str, data: &Path, per_type: usize, plugins: &[&str], out:
 
     let t = Instant::now();
     let nifs = pick(&src, &[".nif"], per_type);
-    let (parse, trip) = check_nifs(&src, &nifs);
+    let (parse, trip, shade) = check_nifs(&src, &nifs);
     section(out, &format!("NIF parse ({} sampled)", nifs.len()), &parse);
     section(out, "NIF byte-exact round trip", &trip);
+    section(out, "FO4 lighting shader layout", &shade);
 
     let mats = pick(&src, &[".bgsm", ".bgem"], per_type);
     let (parse, trip) = check_materials(&src, &mats);

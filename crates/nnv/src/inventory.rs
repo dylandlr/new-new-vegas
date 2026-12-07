@@ -310,6 +310,17 @@ fn inspect(source: &DataSource, f: &FileRef, opts: &Options) -> Asset {
                 for w in &s.warnings {
                     a.issues.push(format!("decode:{w}"));
                 }
+                if s.game == nif::Game::Fo4 && n.bs_version() == 130 {
+                    // Shaders without a material file carry their own lighting
+                    // values; `nnv lightfix --meshes` checks those.
+                    let inline = nnv_formats::shader::fo4_shaders(&n)
+                        .iter()
+                        .filter(|(_, r)| r.as_ref().is_ok_and(|sh| !sh.uses_material_file()))
+                        .count();
+                    if inline > 0 {
+                        a.issues.push(format!("inline_shader:{inline}"));
+                    }
+                }
                 let size = s.size();
                 if kind == Kind::Mesh
                     && !s.skinned
@@ -380,6 +391,7 @@ fn issue_weight(issue: &str) -> f64 {
         "material_version" => 2.0,
         "no_mips" | "uncompressed" => 1.0,
         "normal_format" => 0.5,
+        "inline_shader" => 1.0,
         _ => 0.5,
     }
 }

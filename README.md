@@ -202,6 +202,16 @@ Textures and meshes that got no replacement are improved last:
   --report "$work\subdivide-report.csv"
 ```
 
+All steps write into the same mod folder. The steps that change Fallout
+34's own files (`lightfix --apply`, `upscale`, `subdivide`) start from the
+mod folder's copy when an earlier step already wrote one, so a lighting fix
+survives the polygon increase, and a mesh `apply` replaced gets its
+lighting checked instead of being overwritten with Fallout 34's original.
+Run them in the order above. Running `upscale` or `subdivide` again skips
+files that are already bigger in the mod folder; `lightfix` re-checks the
+fixed copy, and whether a second pass changes it again is untested. To redo
+a step from scratch, delete its files from the mod folder first.
+
 How `nnv subdivide` works: each level (`--levels`, default 1) splits every
 triangle into four. New points on smooth edges sit on the curve the
 neighbouring normals describe (PN triangles); on hard edges such as a can's

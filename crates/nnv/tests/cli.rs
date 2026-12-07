@@ -321,6 +321,28 @@ fn whole_pipeline_on_synthetic_data() {
         Dds::parse(&std::fs::read(up.join("textures/fallout34/clutter/barrel01_d.dds")).unwrap())
             .unwrap();
     assert_eq!((t.info.width, t.info.format), (256, Format::Bc1));
+    // Running it again starts from the mod folder's copy and does not
+    // upscale twice.
+    nnv(&[
+        &"upscale",
+        &"--data",
+        &fo34,
+        &"--list",
+        &inv.join("inventory.csv"),
+        &"--out",
+        &up,
+        &"--report",
+        &dir.join("up2.csv"),
+    ]);
+    let again = std::fs::read_to_string(dir.join("up2.csv")).unwrap();
+    assert!(
+        again.contains("already upscaled in the mod folder"),
+        "{again}"
+    );
+    let t =
+        Dds::parse(&std::fs::read(up.join("textures/fallout34/clutter/barrel01_d.dds")).unwrap())
+            .unwrap();
+    assert_eq!(t.info.width, 256);
 
     // --- Polygon increase on a FO4-format barrel; an FNV-era mesh is
     // reported, not touched. (Own folder, so the match below sees one mesh.)
@@ -366,6 +388,31 @@ fn whole_pipeline_on_synthetic_data() {
     assert!(
         !sub.join("meshes/fallout34/clutter/metalbarrel01.nif")
             .exists()
+    );
+    // A second run reads the mod folder's copy and leaves it alone.
+    nnv(&[
+        &"subdivide",
+        &"--data",
+        &fo34b,
+        &"--list",
+        &sub_list,
+        &"--out",
+        &sub,
+        &"--report",
+        &sub_report,
+    ]);
+    let report = std::fs::read_to_string(&sub_report).unwrap();
+    assert!(
+        report.contains("already subdivided in the mod folder"),
+        "{report}"
+    );
+    let n = nnv_formats::nif::Nif::parse(
+        &std::fs::read(sub.join("meshes/fallout34/clutter/barrel02.nif")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        nnv_formats::geometry::parse(&n, 1).unwrap().triangles.len(),
+        48 * 4
     );
 
     // --- Match it against FO4.

@@ -248,3 +248,16 @@ impl DataSource {
         }
     }
 }
+
+/// Read `path` from the mod folder `out` when an earlier step (or an
+/// earlier run) wrote it there, else from `src`. Steps that change Fallout
+/// 34's files read this way, so their fixes stack instead of each one
+/// starting again from the original. The flag is true for the mod copy.
+pub fn read_mod_first(out: &Path, src: &DataSource, path: &str) -> Result<(Vec<u8>, bool)> {
+    let p = out.join(path);
+    match std::fs::read(&p) {
+        Ok(b) => Ok((b, true)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok((src.read(path)?, false)),
+        Err(e) => Err(e).with_context(|| format!("reading {}", p.display())),
+    }
+}

@@ -201,7 +201,20 @@ pub fn one(src: &DataSource, path: &str, out: &Path, opts: &Options) -> Row {
         ..Default::default()
     };
     let res = (|| -> Result<()> {
-        let d = Dds::parse(&src.read(path)?)?;
+        let (bytes, from_mod) = crate::vfs::read_mod_first(out, src, path)?;
+        let d = Dds::parse(&bytes)?;
+        if from_mod {
+            // Written by an earlier step (lightfix) or an earlier run.
+            if let Ok(orig) = src.read(path).and_then(|b| Ok(Dds::parse(&b)?))
+                && (d.info.width > orig.info.width || d.info.height > orig.info.height)
+            {
+                row.method = "skipped".into();
+                row.notes
+                    .push("already upscaled in the mod folder (delete it there to redo)".into());
+                return Ok(());
+            }
+            row.notes.push("started from the mod folder's copy".into());
+        }
         if d.info.cubemap || d.info.depth > 1 || d.info.array_size > 1 {
             row.method = "skipped".into();
             row.notes.push("cubemap, volume or array".into());

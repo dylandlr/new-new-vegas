@@ -21,7 +21,7 @@ mod vfs;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use nnv_formats::bgsm::Material;
-use nnv_formats::{ba2, bsa, dds, esp, nif, paths};
+use nnv_formats::{ba2, bsa, dds, esp, geometry, nif, paths};
 use std::collections::{BTreeSet, HashMap};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -1092,9 +1092,18 @@ fn lightfix_cmd(a: LightfixArgs) -> Result<()> {
             return None;
         }
         let c = paths::under_root(p, "textures");
-        let bytes = std::iter::once(&src)
-            .chain(fallbacks.iter())
-            .find_map(|s| s.read(&c).ok())?;
+        // With --apply, a texture an earlier run rewrote is read back from
+        // the mod folder, so running again does not scale it twice.
+        let bytes = a
+            .apply
+            .as_ref()
+            .and_then(|out| vfs::read_mod_first(out, &src, &c).ok())
+            .map(|(b, _)| b)
+            .or_else(|| {
+                std::iter::once(&src)
+                    .chain(fallbacks.iter())
+                    .find_map(|s| s.read(&c).ok())
+            })?;
         let img = profile::sample(&bytes, edge)?;
         Some((c, bytes, img))
     };
@@ -1103,7 +1112,11 @@ fn lightfix_cmd(a: LightfixArgs) -> Result<()> {
         .par_iter()
         .map(|path| {
             let res: Result<serde_json::Value> = (|| {
-                let Material::Bgsm(m) = Material::parse(&src.read(path)?)? else { unreachable!() };
+                let bytes = match &a.apply {
+                    Some(out) => vfs::read_mod_first(out, &src, path)?.0,
+                    None => src.read(path)?,
+                };
+                let Material::Bgsm(m) = Material::parse(&bytes)? else { unreachable!() };
                 if m.base.version != 2 {
                     return Ok(serde_json::json!({"material": path, "skipped": format!("version {}", m.base.version)}));
                 }
@@ -1292,7 +1305,11 @@ fn lightfix_meshes(
         .par_iter()
         .map(|path| {
             let res: Result<Vec<serde_json::Value>> = (|| {
-                let mut n = nif::Nif::parse(&src.read(path)?)?;
+                let bytes = match &a.apply {
+                    Some(out) => vfs::read_mod_first(out, src, path)?.0,
+                    None => src.read(path)?,
+                };
+                let mut n = nif::Nif::parse(&bytes)?;
                 if n.bs_version() != 130 {
                     return Ok(Vec::new());
                 }
@@ -1449,10 +1466,25 @@ fn subdivide_cmd(a: SubdivideArgs) -> Result<()> {
         .par_iter()
         .map(|p| {
             let r = (|| -> Result<Vec<subdivide::ShapeReport>> {
-                let bytes = src.read(p)?;
+                let (bytes, from_mod) = vfs::read_mod_first(&a.out, &src, p)?;
                 let mut nif = nif::Nif::parse(&bytes)?;
                 if nif.bs_version() != 130 {
                     bail!("not a Fallout 4 mesh (stream {})", nif.bs_version());
+                }
+                if from_mod {
+                    // An earlier step (lightfix) or an earlier run wrote it;
+                    // subdividing twice would multiply triangles by 16.
+                    let triangles = |n: &nif::Nif| -> usize {
+                        geometry::shapes(n)
+                            .iter()
+                            .filter_map(|(_, s)| s.as_ref().ok())
+                            .map(|s| s.triangles.len())
+                            .sum()
+                    };
+                    let orig = nif::Nif::parse(&src.read(p)?)?;
+                    if triangles(&nif) > triangles(&orig) {
+                        bail!("already subdivided in the mod folder (delete it there to redo)");
+                    }
                 }
                 let rep = subdivide::mesh(&mut nif, &opts);
                 if rep.iter().any(|r| r.skipped.is_none()) {
@@ -1495,7 +1527,7 @@ fn subdivide_cmd(a: SubdivideArgs) -> Result<()> {
                     "",
                     "",
                     "",
-                    &format!("error: {e:#}"),
+                    &format!("{e:#}"),
                 ])?;
             }
             Ok(rep) => {

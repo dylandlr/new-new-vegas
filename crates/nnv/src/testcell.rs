@@ -117,7 +117,7 @@ pub fn build(pairs: &[Pair]) -> Result<(Vec<u8>, Vec<Placed>)> {
             )
         })
         .collect();
-    let object = cell_id & 0x00FF_FFFF;
+    let (block, sub_block) = interior_block(cell_id);
     let cell = Record::new(b"CELL", cell_id)
         .field(b"EDID", zstring(CELL)?)
         .field(b"DATA", 1u16.to_le_bytes().to_vec()) // interior
@@ -127,10 +127,10 @@ pub fn build(pairs: &[Pair]) -> Result<(Vec<u8>, Vec<Placed>)> {
         label: *b"CELL",
         kind: 0,
         children: vec![Node::Group {
-            label: ((object % 10) as i32).to_le_bytes(),
+            label: block.to_le_bytes(),
             kind: 2,
             children: vec![Node::Group {
-                label: (((object / 10) % 10) as i32).to_le_bytes(),
+                label: sub_block.to_le_bytes(),
                 kind: 3,
                 children: vec![
                     Node::Record(cell),
@@ -157,6 +157,14 @@ pub fn build(pairs: &[Pair]) -> Result<(Vec<u8>, Vec<Placed>)> {
     ];
     let bytes = plugin("nnv", &["Fallout4.esm"], next, &body)?;
     Ok((bytes, placed))
+}
+
+/// Block and sub-block group labels of an interior cell: the last and
+/// second-to-last decimal digit of its object id (xEdit's rule; a Creation
+/// Kit-made Starfield plugin agrees).
+pub fn interior_block(form_id: u32) -> (i32, i32) {
+    let object = form_id & 0x00FF_FFFF;
+    ((object % 10) as i32, ((object / 10) % 10) as i32)
 }
 
 fn stat(form: u32, edid: &str, item: &Item) -> Result<Record> {
@@ -262,6 +270,30 @@ mod tests {
         assert_eq!((b[2], a[2]), (0.0, 0.0));
         assert!(placed[1].after[1] - 30.0 > placed[0].after[1] + 10.0);
         assert!(placed[1].before.is_none());
+    }
+
+    #[test]
+    fn interior_block_numbers_match_a_creation_kit_plugin() {
+        let Some(dir) = std::env::var_os("NNV_TESTING_PLUGINS") else {
+            return;
+        };
+        // Starfield's Blank.esp holds one interior cell, written by the
+        // Creation Kit: CELL top group > block (2) > sub-block (3) > CELL.
+        let b = std::fs::read(std::path::Path::new(&dir).join("Starfield/Data/Blank.esp")).unwrap();
+        let u32_at = |i: usize| u32::from_le_bytes(b[i..i + 4].try_into().unwrap());
+        let top = (0..b.len() - 24)
+            .find(|&i| {
+                &b[i..i + 4] == b"GRUP" && &b[i + 8..i + 12] == b"CELL" && u32_at(i + 12) == 0
+            })
+            .expect("CELL top group");
+        let block = top + 24;
+        let sub = block + 24;
+        let cell = sub + 24;
+        assert_eq!((u32_at(block + 12), u32_at(sub + 12)), (2, 3));
+        assert_eq!(&b[cell..cell + 4], b"CELL");
+        let (want_block, want_sub) = interior_block(u32_at(cell + 12));
+        assert_eq!(u32_at(block + 8) as i32, want_block);
+        assert_eq!(u32_at(sub + 8) as i32, want_sub);
     }
 
     #[test]

@@ -93,10 +93,11 @@ Not verified yet (needs your game files; `nnv selftest` checks most of it):
   meshes instead of 6.
 - The test cell plugin has not been loaded by the game, the Creation Kit
   or xEdit. Its header is byte for byte the one the Creation Kit writes
-  (checked against a real FO4 plugin), and `nnv`'s own plugin reader finds
-  every reference and its mesh, but the cell, lighting and static records
-  are built from xEdit's definitions only. Open it in xEdit first; it
-  should load with no errors.
+  (checked against a real FO4 plugin), its cell group nesting and block
+  numbers match a Creation Kit-made Starfield plugin, and `nnv`'s own
+  plugin reader finds every reference and its mesh, but the cell, lighting
+  and static records are built from xEdit's definitions only. Open it in
+  xEdit first; it should load with no errors.
 - Match quality on real names. Matching is by file and editor-ID names, so it
   finds `MetalBarrel01` for `NVMetalBarrel01` but cannot know that two
   differently named objects look alike.

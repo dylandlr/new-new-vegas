@@ -29,6 +29,7 @@ This repository contains code only, never game files.
 | `nnv upscale` | Enlarges low-resolution textures: an AI upscaler you supply (such as Real-ESRGAN) for colour maps, bicubic plus renormalizing for normal maps, bicubic for other data maps. |
 | `nnv subdivide` | Adds polygons to meshes that got no replacement: rounds curved surfaces and rims, leaves flat faces and boxy shapes alone. |
 | `nnv tangents` | Rebuilds broken tangent frames (missing, zero, swapped or flipped), the usual cause of wrong normal-map lighting on converted meshes. Leaves good ones alone. |
+| `nnv testcell` | Writes `NNVTestCell.esp`: one interior cell with even lighting where every changed mesh stands next to Fallout 34's original, for checking in game. |
 | `nnv apply` | Writes the replacements you accepted in the review table into the override mod, at the Fallout 34 paths they replace. Skips skinned meshes unless asked. |
 | `nnv ba2`, `nnv bsa` | List, extract and (BA2 only) pack archives. |
 | `nnv extract` | Copy listed files out of a whole data folder, whichever archive they are in. |
@@ -84,6 +85,12 @@ Not verified yet (needs your game files; `nnv selftest` checks most of it):
   shapes `nnv tangents` would rebuild; on Bethesda's own FO4 meshes that
   should be close to none, which checks the convention on thousands of
   meshes instead of 6.
+- The test cell plugin has not been loaded by the game, the Creation Kit
+  or xEdit. Its header is byte for byte the one the Creation Kit writes
+  (checked against a real FO4 plugin), and `nnv`'s own plugin reader finds
+  every reference and its mesh, but the cell, lighting and static records
+  are built from xEdit's definitions only. Open it in xEdit first; it
+  should load with no errors.
 - Match quality on real names. Matching is by file and editor-ID names, so it
   finds `MetalBarrel01` for `NVMetalBarrel01` but cannot know that two
   differently named objects look alike.
@@ -217,7 +224,22 @@ Textures and meshes that got no replacement are improved last:
 # --list with a mesh list or inventory.csv). Add --add-missing to give
 # tangents to shapes that have none.
 .\nnv.exe tangents --data $fo34 --out "$work\mod" --report "$work\tangents-report.csv"
+
+# Look at the results in game: a test plugin with every changed mesh next
+# to its original (at most 200; --filter clutter to pick some).
+.\nnv.exe testcell --data $fo34 --mod "$work\mod" --out "$work\testcell"
 ```
+
+Install the mod folder, then `testcell` as a second mod after it, enable
+`NNVTestCell.esp`, and in the console type `coc NNVTestCell`, then `tcl` to
+fly (the cell has no floor). Each row has Fallout 34's original on the left
+(negative X) and the changed mesh on the right; `nnvtest-index.csv` lists
+the rows. The original keeps its own mesh but uses the same texture and
+material paths, so with lighting fixes installed both sides show the fixed
+materials: the comparison shows shape, tangent and in-mesh shader changes.
+Skinned meshes are left out (they need a body to show properly; wear
+them). The lighting is a fixed grey ambient plus one warm light from above,
+not a game location's.
 
 All steps write into the same mod folder. The steps that change Fallout
 34's own files (`lightfix --apply`, `upscale`, `subdivide`, `tangents`)

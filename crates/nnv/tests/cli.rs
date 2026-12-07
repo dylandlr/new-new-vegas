@@ -460,6 +460,36 @@ fn whole_pipeline_on_synthetic_data() {
         bytes
     );
 
+    // --- Test cell: the changed barrel next to Fallout 34's original.
+    let cell = dir.join("testcell");
+    nnv(&[
+        &"testcell",
+        &"--data",
+        &fo34b,
+        &"--mod",
+        &sub,
+        &"--out",
+        &cell,
+    ]);
+    let esp = std::fs::read(cell.join("NNVTestCell.esp")).unwrap();
+    let p = nnv_formats::esp::Plugin::parse("NNVTestCell.esp", &esp).unwrap();
+    assert_eq!(p.record_counts.get("REFR"), Some(&2));
+    let uses = nnv_formats::esp::model_placements(&[p]);
+    assert!(
+        uses.contains_key("meshes/fallout34/clutter/barrel02.nif"),
+        "{uses:?}"
+    );
+    assert!(uses.contains_key("meshes/nnvtest/original/fallout34/clutter/barrel02.nif"));
+    assert_eq!(
+        std::fs::read(cell.join("meshes/nnvtest/original/fallout34/clutter/barrel02.nif")).unwrap(),
+        fixtures::fo4_cylinder(12)
+    );
+    let index = std::fs::read_to_string(cell.join("nnvtest-index.csv")).unwrap();
+    assert!(
+        index.contains("meshes/fallout34/clutter/barrel02.nif"),
+        "{index}"
+    );
+
     // --- Match it against FO4.
     let m = dir.join("match");
     nnv(&[&"match", &"--data", &fo34, &"--fo4", &fo4, &"--out", &m]);

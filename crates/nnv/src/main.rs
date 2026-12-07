@@ -14,6 +14,7 @@ mod review;
 mod selftest;
 mod subdivide;
 mod tangents;
+mod testcell;
 #[cfg(test)]
 mod testutil;
 mod upscale;
@@ -99,6 +100,9 @@ enum Cmd {
     /// of wrong normal-map lighting on converted meshes). Writes to the
     /// override mod.
     Tangents(TangentsArgs),
+    /// Write a test plugin with one interior cell (coc NNVTestCell) that
+    /// shows every mesh in the mod folder next to Fallout 34's original.
+    Testcell(TestcellArgs),
     /// Merge a language model's answers to review.jsonl into matches.csv.
     Review(ReviewArgs),
 }
@@ -117,6 +121,27 @@ struct ReviewArgs {
     /// Output table (default: matches-reviewed.csv next to matches.csv).
     #[arg(long)]
     out: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct TestcellArgs {
+    /// Data folder holding the originals (Fallout 34 output).
+    #[arg(long)]
+    data: PathBuf,
+    /// The override mod folder whose meshes to show.
+    #[arg(long = "mod")]
+    mod_dir: PathBuf,
+    /// Where to write NNVTestCell.esp and the copies of the originals
+    /// (meshes\nnvtest\original\...). Install it like a mod, after the
+    /// override mod.
+    #[arg(long)]
+    out: PathBuf,
+    /// Show at most this many meshes (sorted by path).
+    #[arg(long, default_value_t = 200)]
+    max: usize,
+    /// Only meshes whose path contains this text.
+    #[arg(long)]
+    filter: Option<String>,
 }
 
 #[derive(Args)]
@@ -539,6 +564,7 @@ fn main() -> Result<()> {
         Cmd::Upscale(a) => upscale_cmd(a),
         Cmd::Subdivide(a) => subdivide_cmd(a),
         Cmd::Tangents(a) => tangents_cmd(a),
+        Cmd::Testcell(a) => testcell_cmd(a),
         Cmd::Review(a) => {
             let dir = a.matches.parent().unwrap_or(Path::new("."));
             let jsonl = a.jsonl.unwrap_or_else(|| dir.join("matches.jsonl"));
@@ -1483,6 +1509,135 @@ fn subdivide_list(p: &Path) -> Result<Vec<String>> {
             .map(|l| paths::under_root(l, "meshes"))
             .collect())
     }
+}
+
+/// Vertex bounding box over all shapes of a mesh (shape-local positions;
+/// node transforms are not applied).
+fn mesh_bounds(n: &nif::Nif) -> Option<([f32; 3], [f32; 3])> {
+    let mut lo = [f32::MAX; 3];
+    let mut hi = [f32::MIN; 3];
+    for (_, s) in geometry::shapes(n) {
+        for v in s.ok()?.vertices {
+            for k in 0..3 {
+                lo[k] = lo[k].min(v.position[k]);
+                hi[k] = hi[k].max(v.position[k]);
+            }
+        }
+    }
+    (lo[0] <= hi[0]).then_some((lo, hi))
+}
+
+fn testcell_cmd(a: TestcellArgs) -> Result<()> {
+    let src = open_source(&a.data, None, "fo34", true)?;
+    let modded = open_source(&a.mod_dir, None, "mod", true)?;
+    let filter = a.filter.as_ref().map(|f| paths::normalize(f));
+    let mut list: Vec<&String> = modded
+        .files
+        .keys()
+        .filter(|k| k.ends_with(".nif") && !k.starts_with("meshes/nnvtest/"))
+        .filter(|k| filter.as_ref().is_none_or(|f| k.contains(f.as_str())))
+        .collect();
+    list.sort();
+    let mut pairs = Vec::new();
+    let mut rows = Vec::new();
+    let mut skipped = Vec::new();
+    for p in list {
+        if pairs.len() >= a.max {
+            skipped.push((p.clone(), format!("over --max {}", a.max)));
+            continue;
+        }
+        let n = match modded.read(p).and_then(|b| Ok(nif::Nif::parse(&b)?)) {
+            Ok(n) if n.bs_version() == 130 => n,
+            Ok(n) => {
+                skipped.push((
+                    p.clone(),
+                    format!("not a Fallout 4 mesh (stream {})", n.bs_version()),
+                ));
+                continue;
+            }
+            Err(e) => {
+                skipped.push((p.clone(), format!("{e:#}")));
+                continue;
+            }
+        };
+        // A skinned mesh placed as a static has no skeleton to follow, so
+        // what it would show is not a fair test: wear it instead.
+        if geometry::shapes(&n)
+            .iter()
+            .any(|(_, s)| s.as_ref().is_ok_and(|s| s.is_skinned()))
+        {
+            skipped.push((p.clone(), "skinned: check it by wearing it".into()));
+            continue;
+        }
+        let Some((min, max)) = mesh_bounds(&n) else {
+            skipped.push((p.clone(), "no readable vertex data".into()));
+            continue;
+        };
+        let rel = p.strip_prefix("meshes/").unwrap_or(p);
+        let before = match src.read(p) {
+            Ok(orig) => {
+                let copy = format!("meshes/nnvtest/original/{rel}");
+                write_out(&a.out, &copy, &orig)?;
+                let (omin, omax) = nif::Nif::parse(&orig)
+                    .ok()
+                    .and_then(|o| mesh_bounds(&o))
+                    .unwrap_or((min, max));
+                Some(testcell::Item {
+                    model: paths::to_game(copy.strip_prefix("meshes/").unwrap_or(&copy)),
+                    min: omin,
+                    max: omax,
+                })
+            }
+            Err(_) => None,
+        };
+        rows.push(p.clone());
+        pairs.push(testcell::Pair {
+            after: testcell::Item {
+                model: paths::to_game(rel),
+                min,
+                max,
+            },
+            before,
+        });
+    }
+    let (bytes, placed) = testcell::build(&pairs)?;
+    write_out(&a.out, testcell::PLUGIN, &bytes)?;
+    let mut w = csv::Writer::from_path(a.out.join("nnvtest-index.csv"))?;
+    w.write_record(["row", "path", "original_x", "changed_x", "y", "note"])?;
+    for (p, pl) in rows.iter().zip(&placed) {
+        w.write_record([
+            pl.row.to_string(),
+            p.clone(),
+            pl.before
+                .map(|b| format!("{:.0}", b[0]))
+                .unwrap_or_default(),
+            format!("{:.0}", pl.after[0]),
+            format!("{:.0}", pl.after[1]),
+            if pl.before.is_some() {
+                String::new()
+            } else {
+                "no original in --data".into()
+            },
+        ])?;
+    }
+    for (p, why) in &skipped {
+        w.write_record(["", p.as_str(), "", "", "", why.as_str()])?;
+    }
+    w.flush()?;
+    eprintln!(
+        "{} meshes placed ({} with their original), {} skipped; wrote {} and nnvtest-index.csv to {}",
+        pairs.len(),
+        placed.iter().filter(|p| p.before.is_some()).count(),
+        skipped.len(),
+        testcell::PLUGIN,
+        a.out.display()
+    );
+    eprintln!(
+        "In game: enable {}, then in the console: coc {}, tcl (fly), tfc for a free camera.",
+        testcell::PLUGIN,
+        testcell::CELL
+    );
+    Ok(())
 }
 
 fn tangents_cmd(a: TangentsArgs) -> Result<()> {

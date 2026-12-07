@@ -20,6 +20,7 @@ pub mod fixtures;
 pub mod geometry;
 pub mod nif;
 pub mod paths;
+pub mod plugin_write;
 pub mod reader;
 pub mod shader;
 pub mod source;

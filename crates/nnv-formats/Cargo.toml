@@ -1,0 +1,15 @@
+[package]
+name = "nnv-formats"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bcdec_rs = "0.2.1"
+flate2 = "1.1.11"
+lz4_flex = "0.14.2"
+serde = { version = "1.0.229", features = ["derive"] }
+texpresso = "2.0.2"
+thiserror = "2.0.21"

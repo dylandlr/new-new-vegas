@@ -1,0 +1,349 @@
+//! Turn reviewed match decisions into override files: each accepted
+//! replacement mesh is written at the Fallout 34 path it replaces, so the
+//! game picks it up without any plugin edits.
+//!
+//! - `fo4`: the Fallout 4 mesh is copied out of the FO4 data. Its textures and
+//!   materials already ship with Fallout 4 and are not copied.
+//! - `fo76`: the mesh comes from a folder of FO76 meshes already converted to
+//!   FO4 format and retargeted (`nnv nif retarget`); its converted materials
+//!   and textures come from `nnv convert76` output.
+//! - `fanmade`: the mesh and every material and texture it references that the
+//!   fan-made folder has are copied. Plugins are never read or copied.
+//!
+//! Skinned meshes (armour, bodies, creatures) depend on a skeleton and are
+//! skipped unless asked for: swapping them blindly breaks them.
+
+use crate::vfs::DataSource;
+use anyhow::{Context, Result, bail};
+use nnv_formats::bgsm::Material;
+use nnv_formats::{nif, paths};
+use serde::Serialize;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+/// One reviewed row (from `matches.csv`, possibly edited by hand).
+#[derive(Debug, Clone)]
+pub struct Decision {
+    /// Fallout 34 mesh path being replaced.
+    pub path: String,
+    /// `fo4`, `fo76` or `fanmade` (other values are skipped).
+    pub decision: String,
+    /// Source label of the chosen candidate (`fo4`, `fo76`, `fanmade:<id>`).
+    pub source: String,
+    /// Candidate mesh path.
+    pub candidate: String,
+}
+
+/// Read `matches.csv`. Rows whose `decision` is not an action are kept and
+/// reported as skipped.
+pub fn read_matches(path: &Path) -> Result<Vec<Decision>> {
+    let mut r = csv::Reader::from_path(path).with_context(|| path.display().to_string())?;
+    let h = r.headers()?.clone();
+    let col = |n: &str| {
+        h.iter()
+            .position(|x| x == n)
+            .with_context(|| format!("{} has no `{n}` column", path.display()))
+    };
+    let (pc, dc, sc, bc) = (
+        col("path")?,
+        col("decision")?,
+        col("best_source")?,
+        col("best_path")?,
+    );
+    let mut out = Vec::new();
+    for rec in r.records() {
+        let rec = rec?;
+        let get = |i: usize| rec.get(i).unwrap_or("").trim().to_string();
+        out.push(Decision {
+            path: paths::normalize(&get(pc)),
+            decision: get(dc).to_ascii_lowercase(),
+            source: get(sc).to_ascii_lowercase(),
+            candidate: paths::normalize(&get(bc)),
+        });
+    }
+    Ok(out)
+}
+
+/// What happened to one row.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Applied {
+    /// Fallout 34 path.
+    pub path: String,
+    /// Decision taken.
+    pub decision: String,
+    /// Mesh used.
+    pub candidate: String,
+    /// `written`, `skipped` or `failed`.
+    pub status: String,
+    /// Files written (canonical paths under the output folder).
+    pub written: Vec<String>,
+    /// Things to look at in game.
+    pub warnings: Vec<String>,
+}
+
+/// Sources available to `apply`.
+pub struct Sources<'a> {
+    /// Fallout 34 output, to compare sizes against.
+    pub fo34: Option<&'a DataSource>,
+    /// Fallout 4 data.
+    pub fo4: Option<&'a DataSource>,
+    /// FO76 meshes converted to FO4 format (a Data-style folder).
+    pub fo76_meshes: Option<&'a DataSource>,
+    /// Fan-made folders by label (`fanmade:<id>`).
+    pub fanmade: BTreeMap<String, &'a DataSource>,
+}
+
+fn write(out: &Path, canonical: &str, bytes: &[u8]) -> Result<()> {
+    let p = out.join(canonical);
+    std::fs::create_dir_all(p.parent().context("path has no folder")?)?;
+    std::fs::write(&p, bytes).with_context(|| p.display().to_string())
+}
+
+/// Apply every row. `include_skinned` allows skinned meshes through.
+pub fn run(rows: &[Decision], src: &Sources, out: &Path, include_skinned: bool) -> Vec<Applied> {
+    let mut claimed: BTreeSet<String> = BTreeSet::new();
+    rows.iter()
+        .map(|d| {
+            let mut a = Applied {
+                path: d.path.clone(),
+                decision: d.decision.clone(),
+                candidate: d.candidate.clone(),
+                ..Default::default()
+            };
+            if !matches!(d.decision.as_str(), "fo4" | "fo76" | "fanmade") {
+                a.status = "skipped".into();
+                a.warnings
+                    .push(format!("decision `{}` has nothing to apply", d.decision));
+                return a;
+            }
+            match apply_one(d, src, out, include_skinned, &mut claimed, &mut a) {
+                Ok(()) => {
+                    a.status = if a.written.is_empty() {
+                        "skipped".into()
+                    } else {
+                        "written".into()
+                    }
+                }
+                Err(e) => {
+                    a.status = "failed".into();
+                    a.warnings.push(format!("{e:#}"));
+                }
+            }
+            a
+        })
+        .collect()
+}
+
+fn apply_one(
+    d: &Decision,
+    src: &Sources,
+    out: &Path,
+    include_skinned: bool,
+    claimed: &mut BTreeSet<String>,
+    a: &mut Applied,
+) -> Result<()> {
+    if d.candidate.is_empty() {
+        bail!("no candidate path");
+    }
+    let from: &DataSource = match d.decision.as_str() {
+        "fo4" => src.fo4.context("--fo4 not given")?,
+        "fo76" => src.fo76_meshes.context("--fo76-meshes not given")?,
+        _ => {
+            let label = if d.source.starts_with("fanmade") {
+                d.source.clone()
+            } else {
+                bail!("fanmade row without a fanmade source")
+            };
+            *src.fanmade
+                .get(&label)
+                .with_context(|| format!("no --fanmade folder for {label}"))?
+        }
+    };
+    let bytes = from
+        .read(&d.candidate)
+        .with_context(|| format!("{} not in {}", d.candidate, from.label))?;
+    let n = nif::Nif::parse(&bytes).with_context(|| format!("parsing {}", d.candidate))?;
+    let s = n.summary();
+    if s.game != nif::Game::Fo4 {
+        bail!(
+            "{} is a {:?} mesh, not FO4 format (convert it first)",
+            d.candidate,
+            s.game
+        );
+    }
+    if s.skinned && !include_skinned {
+        a.warnings.push(
+            "skinned mesh: skipped (use --include-skinned after checking the skeleton)".into(),
+        );
+        return Ok(());
+    }
+    if let Some(fo34) = src.fo34
+        && let Some(old) = fo34
+            .read(&d.path)
+            .ok()
+            .and_then(|b| nif::Nif::parse(&b).ok())
+            .and_then(|n| n.summary().size())
+        && let Some(new) = s.size()
+    {
+        let r = new / old.max(1e-3);
+        if !(0.67..=1.5).contains(&r) {
+            a.warnings.push(format!(
+                "size {new:.0} vs original {old:.0} (x{r:.2}): check placement and scale in game"
+            ));
+        }
+    }
+    if s.has_collision {
+        a.warnings
+            .push("has collision from the replacement; the original's collision is gone".into());
+    } else {
+        a.warnings.push("no collision in the replacement".into());
+    }
+    write(out, &d.path, &bytes)?;
+    a.written.push(d.path.clone());
+
+    if d.decision == "fanmade" {
+        // Copy what the mesh references that the fan-made folder has.
+        let mut wanted: BTreeSet<String> = s
+            .textures
+            .iter()
+            .map(|t| paths::under_root(t, "textures"))
+            .collect();
+        for m in &s.materials {
+            let mp = paths::under_root(m, "materials");
+            if let Ok(mb) = from.read(&mp) {
+                if claimed.insert(mp.clone()) {
+                    write(out, &mp, &mb)?;
+                    a.written.push(mp.clone());
+                }
+                if let Ok(mat) = Material::parse(&mb) {
+                    wanted.extend(
+                        mat.textures()
+                            .into_iter()
+                            .map(|(_, t)| paths::under_root(t, "textures")),
+                    );
+                }
+            }
+        }
+        for t in wanted {
+            if t == "textures" || t.is_empty() {
+                continue;
+            }
+            match from.read(&t) {
+                Ok(tb) => {
+                    if claimed.insert(t.clone()) {
+                        write(out, &t, &tb)?;
+                        a.written.push(t);
+                    }
+                }
+                Err(_) => {
+                    let in_fo4 = src.fo4.is_some_and(|f| f.contains(&t));
+                    if !in_fo4 {
+                        a.warnings.push(format!("missing texture {t}"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::tempdir;
+    use nnv_formats::bgsm::Bgsm;
+    use nnv_formats::fixtures;
+
+    fn put(root: &Path, rel: &str, bytes: &[u8]) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, bytes).unwrap();
+    }
+
+    #[test]
+    fn fanmade_mesh_brings_its_material_and_textures_but_not_the_plugin() {
+        let dir = tempdir();
+        let fan = dir.join("fan");
+        put(&fan, "meshes/ncr/can01.nif", &fixtures::fo4_mesh());
+        let mut m = Bgsm::new(2);
+        m.diffuse_texture = "Clutter\\Can01_d.dds".into();
+        m.smooth_spec_texture = "Clutter\\Can01_s.dds".into();
+        put(
+            &fan,
+            "materials/clutter/can01.bgsm",
+            &Material::Bgsm(Box::new(m)).to_bytes(),
+        );
+        for t in ["can01_d", "can01_n", "can01_s"] {
+            put(&fan, &format!("textures/clutter/{t}.dds"), b"dds stand-in");
+        }
+        put(&fan, "NCR.esp", b"TES4");
+        let fan_src = DataSource::open("fanmade:98945", &fan, true).unwrap();
+        let rows = vec![
+            Decision {
+                path: "meshes/fallout34/ncr/can01.nif".into(),
+                decision: "fanmade".into(),
+                source: "fanmade:98945".into(),
+                candidate: "meshes/ncr/can01.nif".into(),
+            },
+            Decision {
+                path: "meshes/fallout34/strip/sign.nif".into(),
+                decision: "find_fanmade".into(),
+                source: String::new(),
+                candidate: String::new(),
+            },
+        ];
+        let out = dir.join("mod");
+        let src = Sources {
+            fo34: None,
+            fo4: None,
+            fo76_meshes: None,
+            fanmade: [("fanmade:98945".to_string(), &fan_src)].into(),
+        };
+        let done = run(&rows, &src, &out, false);
+        assert_eq!(done[0].status, "written", "{:?}", done[0]);
+        let mut w = done[0].written.clone();
+        w.sort();
+        assert_eq!(
+            w,
+            [
+                "materials/clutter/can01.bgsm",
+                "meshes/fallout34/ncr/can01.nif",
+                "textures/clutter/can01_d.dds",
+                "textures/clutter/can01_n.dds",
+                "textures/clutter/can01_s.dds"
+            ]
+        );
+        assert_eq!(
+            std::fs::read(out.join("meshes/fallout34/ncr/can01.nif")).unwrap(),
+            fixtures::fo4_mesh()
+        );
+        assert!(!out.join("ncr.esp").exists() && !out.join("NCR.esp").exists());
+        assert_eq!(done[1].status, "skipped");
+    }
+
+    #[test]
+    fn refuses_meshes_that_are_not_fo4_format() {
+        let dir = tempdir();
+        put(&dir, "meshes/a.nif", &fixtures::fnv_mesh());
+        let s = DataSource::open("fo4", &dir, true).unwrap();
+        let rows = vec![Decision {
+            path: "meshes/x.nif".into(),
+            decision: "fo4".into(),
+            source: "fo4".into(),
+            candidate: "meshes/a.nif".into(),
+        }];
+        let src = Sources {
+            fo34: None,
+            fo4: Some(&s),
+            fo76_meshes: None,
+            fanmade: BTreeMap::new(),
+        };
+        let done = run(&rows, &src, &dir.join("out"), false);
+        assert_eq!(done[0].status, "failed");
+        assert!(
+            done[0].warnings[0].contains("not FO4 format"),
+            "{:?}",
+            done[0]
+        );
+    }
+}

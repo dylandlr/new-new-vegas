@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          components: clippy, rustfmt
+      # Real archives and plugins made by Bethesda's tools (MIT, LOOT project).
+      # Pinned to a commit; the tests that use it skip when it is absent.
+      - name: Fetch public test plugins
+        shell: bash
+        run: |
+          git init -q testing-plugins
+          git -C testing-plugins fetch -q --depth 1 https://github.com/Ortham/testing-plugins d9b28a2062a12f3a40bc9b13be9d6f5731c81249
+          git -C testing-plugins checkout -q FETCH_HEAD
+          echo "NNV_TESTING_PLUGINS=$GITHUB_WORKSPACE/testing-plugins" >> "$GITHUB_ENV"
+      - name: Format
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo fmt --all --check
+      - name: Clippy
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --workspace
+      - name: Build release binary
+        if: matrix.os == 'windows-latest'
+        run: cargo build --release -p nnv
+      - name: Upload nnv.exe
+        if: matrix.os == 'windows-latest'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nnv-windows-x64
+          path: target/release/nnv.exe
+          if-no-files-found: error

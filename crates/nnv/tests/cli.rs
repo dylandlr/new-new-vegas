@@ -460,7 +460,14 @@ fn whole_pipeline_on_synthetic_data() {
         bytes
     );
 
-    // --- Test cell: the changed barrel next to Fallout 34's original.
+    // --- Test cell: the changed barrel next to Fallout 34's original. A
+    // FO4 replacement for an FNV-format mesh is shown alone: Fallout 4
+    // cannot show the original.
+    put(
+        &sub,
+        "meshes/fallout34/clutter/metalbarrel01.nif",
+        &fixtures::fo4_cylinder(8),
+    );
     let cell = dir.join("testcell");
     nnv(&[
         &"testcell",
@@ -473,7 +480,7 @@ fn whole_pipeline_on_synthetic_data() {
     ]);
     let esp = std::fs::read(cell.join("NNVTestCell.esp")).unwrap();
     let p = nnv_formats::esp::Plugin::parse("NNVTestCell.esp", &esp).unwrap();
-    assert_eq!(p.record_counts.get("REFR"), Some(&2));
+    assert_eq!(p.record_counts.get("REFR"), Some(&3));
     let uses = nnv_formats::esp::model_placements(&[p]);
     assert!(
         uses.contains_key("meshes/fallout34/clutter/barrel02.nif"),
@@ -491,6 +498,15 @@ fn whole_pipeline_on_synthetic_data() {
     );
     // Subdividing kept the flat bottom where it was.
     assert!(index.contains(",0.0,"), "{index}");
+    assert!(
+        index.contains("original is not a Fallout 4 mesh"),
+        "{index}"
+    );
+    assert!(
+        !cell
+            .join("meshes/nnvtest/original/fallout34/clutter/metalbarrel01.nif")
+            .exists()
+    );
 
     // --- Match it against FO4.
     let m = dir.join("match");

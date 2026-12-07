@@ -6,8 +6,8 @@
 //! object per line, `{"asset": ..., "answer": <candidate path or "none">,
 //! "why": ...}` (`path`, `choice` and `reason` are accepted too). An answer
 //! is only taken when it names one of that asset's candidates (by full path,
-//! or by file name when exactly one candidate has it), so a made-up path
-//! cannot slip into the mod. "none" sends the asset down the replacement
+//! by trailing folders and name, or by a bare file name, each only when
+//! exactly one candidate fits), so a made-up path cannot slip into the mod. "none" sends the asset down the replacement
 //! order: to `find_fanmade` for the known gaps (NCR, Legion, Strip,
 //! securitrons), otherwise to `upscale`.
 //!
@@ -102,18 +102,27 @@ fn read_answers(p: &Path) -> Result<(HashMap<String, Answer>, usize)> {
     Ok((out, bad))
 }
 
-/// Find the candidate an answer names: by full path, else by file name when
-/// that is unambiguous.
+/// Find the candidate an answer names: by full path; else, when the answer
+/// gives folders, by a unique candidate ending in exactly those folders and
+/// name; else, for a bare file name, by a unique candidate with that name.
+/// A path with other folders (the asset's own path, say) matches nothing.
 fn resolve<'a>(row: &'a Row, answer: &str) -> Option<&'a Cand> {
     let all: Vec<&Cand> = row.candidates.values().flatten().collect();
     let want = paths::normalize(answer);
     if let Some(c) = all.iter().find(|c| paths::normalize(&c.path) == want) {
         return Some(c);
     }
-    let name = want.rsplit('/').next().unwrap_or(&want).to_string();
+    let tail = format!("/{want}");
     let by_name: Vec<&&Cand> = all
         .iter()
-        .filter(|c| paths::normalize(&c.path).rsplit('/').next() == Some(name.as_str()))
+        .filter(|c| {
+            let p = paths::normalize(&c.path);
+            if want.contains('/') {
+                p.ends_with(&tail)
+            } else {
+                p.rsplit('/').next() == Some(want.as_str())
+            }
+        })
         .collect();
     match by_name.as_slice() {
         [c] => Some(c),
@@ -182,8 +191,16 @@ pub fn merge(
         let mut f: Vec<String> = rec?.iter().map(str::to_string).collect();
         f.resize(header.len(), String::new());
         let key = paths::normalize(&f[pc]);
-        if let (Some(a), Some(row)) = (answers.get(&key), rows.get(&key)) {
+        if let Some(a) = answers.get(&key) {
             seen += 1;
+            let Some(row) = rows.get(&key) else {
+                // matches.csv and matches.jsonl are from different runs.
+                f[rc] =
+                    "not merged: matches.jsonl lists no candidates for it (run match again)".into();
+                sum.rejected += 1;
+                w.write_record(&f)?;
+                continue;
+            };
             match &a.choice {
                 Some(choice) => match resolve(row, choice) {
                     Some(c) => {
@@ -269,6 +286,51 @@ mod tests {
         .unwrap();
         let out = std::fs::read_to_string(dir.join("out.csv")).unwrap();
         (dir, out, sum)
+    }
+
+    #[test]
+    fn a_path_with_other_folders_is_not_a_candidate() {
+        let (_d, out, sum) = setup(
+            &[
+                // The asset's own path shares the candidate's file name only.
+                r#"{"asset":"meshes/a/crate.nif","answer":"meshes/a/crate.nif"}"#,
+                // Trailing folders that do match pick the candidate.
+                r#"{"asset":"meshes/a/barrel.nif","answer":"fo4/barrel02.nif"}"#,
+            ]
+            .join("\n"),
+        );
+        assert_eq!((sum.rejected, sum.changed), (1, 1), "{out}");
+        assert!(
+            out.contains("rejected: meshes/a/crate.nif is not a candidate"),
+            "{out}"
+        );
+        assert!(out.contains("meshes/fo4/barrel02.nif"), "{out}");
+    }
+
+    #[test]
+    fn answers_for_assets_missing_from_the_candidate_list_are_flagged() {
+        let dir = crate::testutil::tempdir();
+        std::fs::write(
+            dir.join("matches.csv"),
+            "path,decision,best_source,best_path,best_score,reason\nmeshes/a/x.nif,upscale,,,,nothing\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("matches.jsonl"), "").unwrap();
+        std::fs::write(
+            dir.join("answers.jsonl"),
+            r#"{"asset":"meshes/a/x.nif","answer":"none"}"#,
+        )
+        .unwrap();
+        let sum = merge(
+            &dir.join("matches.csv"),
+            &dir.join("matches.jsonl"),
+            &dir.join("answers.jsonl"),
+            &dir.join("out.csv"),
+        )
+        .unwrap();
+        assert_eq!((sum.rejected, sum.unknown), (1, 0));
+        let out = std::fs::read_to_string(dir.join("out.csv")).unwrap();
+        assert!(out.contains("run match again"), "{out}");
     }
 
     #[test]

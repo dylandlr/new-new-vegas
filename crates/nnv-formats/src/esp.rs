@@ -78,7 +78,8 @@ pub struct Plugin {
     pub precombined: HashMap<FormKey, u32>,
     /// Cells with a non-empty precombined reference list.
     pub combined_cells: u32,
-    /// Cells whose precombined reference list could not be read.
+    /// Cells that could not be read (bad compressed data, field sizes or
+    /// precombined reference list); they count as cells without precombines.
     pub bad_xcri: u32,
 }
 
@@ -166,23 +167,28 @@ impl Plugin {
             if ty == "CELL" {
                 combined.clear();
                 if flags & FLAG_DELETED == 0 {
-                    let unpacked;
-                    let data = if flags & FLAG_COMPRESSED != 0 {
-                        unpacked = decompress(data)
-                            .map_err(|e| Error::invalid(format!("CELL {form:08X}: {e}")))?;
-                        &unpacked[..]
-                    } else {
-                        data
-                    };
-                    for (fty, fdata) in fields(data)? {
-                        if fty == *b"XCRI" {
-                            // A list we cannot read must not cost the whole
-                            // plugin: count it and treat the cell as plain.
-                            match combined_refs(fdata) {
-                                Ok(c) => combined = c,
-                                Err(_) => p.bad_xcri += 1,
+                    // Cells were skipped before precombines were read; a cell
+                    // we cannot read must not cost the whole plugin: count it
+                    // and treat it as plain.
+                    let read = || -> Result<HashSet<u32>> {
+                        let unpacked;
+                        let data = if flags & FLAG_COMPRESSED != 0 {
+                            unpacked = decompress(data)?;
+                            &unpacked[..]
+                        } else {
+                            data
+                        };
+                        let mut refs = HashSet::new();
+                        for (fty, fdata) in fields(data)? {
+                            if fty == *b"XCRI" {
+                                refs = combined_refs(fdata)?;
                             }
                         }
+                        Ok(refs)
+                    };
+                    match read() {
+                        Ok(c) => combined = c,
+                        Err(_) => p.bad_xcri += 1,
                     }
                     if !combined.is_empty() {
                         p.combined_cells += 1;
@@ -637,6 +643,19 @@ pub(crate) mod tests {
         ));
         let p = Plugin::parse("Test.esm", &out).unwrap();
         assert_eq!((p.bad_xcri, p.combined_cells), (1, 0));
+
+        // Neither does a damaged compressed cell or one whose field runs
+        // past the record.
+        let mut out = record(b"TES4", 0, 0, &{
+            let mut hdr = Writer::new();
+            field(&mut hdr, b"HEDR", &[0u8; 12]);
+            hdr.into_inner()
+        });
+        let mut cells = record(b"CELL", 0x0004_0000, 0x701, &[16, 0, 0, 0, 1, 2, 3, 4]);
+        cells.extend(record(b"CELL", 0, 0x702, b"XCRI\xff\x00"));
+        out.extend(group(b"CELL", &cells));
+        let p = Plugin::parse("Test.esm", &out).unwrap();
+        assert_eq!((p.bad_xcri, p.combined_cells), (2, 0));
     }
 
     #[test]

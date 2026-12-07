@@ -588,12 +588,30 @@ fn print_json<T: serde::Serialize + ?Sized>(v: &T) -> Result<()> {
     Ok(())
 }
 
+/// Write a file under the mod folder. It is written to a temporary name and
+/// renamed into place, so a step reading the mod folder's copy never sees
+/// half a file.
 fn write_out(root: &Path, rel: &str, bytes: &[u8]) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
     let p = root.join(rel);
     if let Some(d) = p.parent() {
         std::fs::create_dir_all(d)?;
     }
-    std::fs::write(&p, bytes).with_context(|| format!("writing {}", p.display()))
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = p.with_file_name(format!(
+        "{name}.nnv-tmp-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, &p).map_err(|e| {
+        std::fs::remove_file(&tmp).ok();
+        anyhow::Error::from(e).context(format!("writing {}", p.display()))
+    })
 }
 
 fn ba2_cmd(c: Ba2Cmd) -> Result<()> {
@@ -1148,17 +1166,19 @@ fn lightfix_cmd(a: LightfixArgs) -> Result<()> {
         .keys()
         .filter(|k| k.ends_with(".bgsm") && filter.as_ref().is_none_or(|f| k.contains(f.as_str())))
         .collect();
+    let started = std::time::SystemTime::now();
     let read_tex = |p: &str, edge: u32| -> Option<(String, Vec<u8>, dds::Image)> {
         if p.trim().is_empty() {
             return None;
         }
         let c = paths::under_root(p, "textures");
         // With --apply, a texture an earlier run rewrote is read back from
-        // the mod folder, so running again does not scale it twice.
+        // the mod folder, so running again does not scale it twice. One this
+        // run rewrote (several materials can share a diffuse) is not.
         let bytes = a
             .apply
             .as_ref()
-            .and_then(|out| vfs::read_mod_first(out, &src, &c).ok())
+            .and_then(|out| vfs::read_mod_first_older(out, &src, &c, Some(started)).ok())
             .map(|(b, _)| b)
             .or_else(|| {
                 std::iter::once(&src)
@@ -1332,7 +1352,11 @@ fn apply_cmd(a: ApplyArgs) -> Result<()> {
     Ok(())
 }
 
+/// A texture sample for judging a mesh's inline shader: with `out` (the
+/// mod folder, under --apply), a copy an earlier step rewrote there, which
+/// is what the game will show.
 fn read_sample(
+    out: Option<&Path>,
     src: &DataSource,
     fallbacks: &[DataSource],
     p: &str,
@@ -1342,9 +1366,14 @@ fn read_sample(
         return None;
     }
     let c = paths::under_root(p, "textures");
-    let bytes = std::iter::once(src)
-        .chain(fallbacks.iter())
-        .find_map(|s| s.read(&c).ok())?;
+    let bytes = out
+        .and_then(|o| vfs::read_mod_first(o, src, &c).ok())
+        .map(|(b, _)| b)
+        .or_else(|| {
+            std::iter::once(src)
+                .chain(fallbacks.iter())
+                .find_map(|s| s.read(&c).ok())
+        })?;
     profile::sample(&bytes, edge)
 }
 
@@ -1391,9 +1420,9 @@ fn lightfix_meshes(
                     let m = lightfix::shader_as_material(&s, maps);
                     let class_path = maps.0.map(|d| paths::under_root(d, "textures")).unwrap_or_else(|| (*path).clone());
                     let class = classify::material_class(&class_path).0;
-                    let d = read_sample(src, fallbacks, &m.diffuse_texture, 256);
-                    let sp = read_sample(src, fallbacks, &m.smooth_spec_texture, 256);
-                    let nm = read_sample(src, fallbacks, &m.normal_texture, 256);
+                    let d = read_sample(a.apply.as_deref(), src, fallbacks, &m.diffuse_texture, 256);
+                    let sp = read_sample(a.apply.as_deref(), src, fallbacks, &m.smooth_spec_texture, 256);
+                    let nm = read_sample(a.apply.as_deref(), src, fallbacks, &m.normal_texture, 256);
                     let asmt = lightfix::assess(&m, d.as_ref(), sp.as_ref(), nm.as_ref(), class, prof, opts);
                     let (patch, notes) = lightfix::fix_to_patch(&asmt.fix);
                     let do_patch = a.apply.is_some() && patch != shader::Patch::default();
@@ -1512,13 +1541,17 @@ fn subdivide_list(p: &Path) -> Result<Vec<String>> {
     }
 }
 
-/// Vertex bounding box over all shapes of a mesh (shape-local positions;
-/// node transforms are not applied).
+/// Vertex bounding box over the readable shapes of a FO4 mesh (shape-local
+/// positions; node transforms are not applied).
 fn mesh_bounds(n: &nif::Nif) -> Option<([f32; 3], [f32; 3])> {
+    if n.bs_version() != 130 {
+        return None;
+    }
     let mut lo = [f32::MAX; 3];
     let mut hi = [f32::MIN; 3];
     for (_, s) in geometry::shapes(n) {
-        for v in s.ok()?.vertices {
+        let Ok(s) = s else { continue };
+        for v in s.vertices {
             for k in 0..3 {
                 lo[k] = lo[k].min(v.position[k]);
                 hi[k] = hi[k].max(v.position[k]);
@@ -1575,23 +1608,48 @@ fn testcell_cmd(a: TestcellArgs) -> Result<()> {
             continue;
         };
         let rel = p.strip_prefix("meshes/").unwrap_or(p);
+        if let Err(e) = nnv_formats::plugin_write::zstring(&paths::to_game(rel)) {
+            skipped.push((p.clone(), format!("path cannot go in a plugin: {e}")));
+            continue;
+        }
+        // Why the row has no original, or why its shift is unknown.
+        let mut orig_note: Option<String> = None;
         let before = match src.read(p) {
-            Ok(orig) => {
-                let copy = format!("meshes/nnvtest/original/{rel}");
-                write_out(&a.out, &copy, &orig)?;
-                let (omin, omax) = nif::Nif::parse(&orig)
-                    .ok()
-                    .and_then(|o| mesh_bounds(&o))
-                    .unwrap_or((min, max));
-                Some(testcell::Item {
-                    model: paths::to_game(copy.strip_prefix("meshes/").unwrap_or(&copy)),
-                    min: omin,
-                    max: omax,
-                })
+            Ok(orig) => match nif::Nif::parse(&orig) {
+                // Fallout 4 cannot show older meshes; placing one could
+                // crash it, so only FO4-format originals are copied.
+                Ok(o) if o.bs_version() == 130 => {
+                    let copy = format!("meshes/nnvtest/original/{rel}");
+                    write_out(&a.out, &copy, &orig)?;
+                    let (omin, omax) = mesh_bounds(&o).unwrap_or_else(|| {
+                        // Placed like the changed mesh; its shift is unknown.
+                        orig_note = Some("original's vertex data unreadable: shift unknown".into());
+                        (min, max)
+                    });
+                    Some(testcell::Item {
+                        model: paths::to_game(copy.strip_prefix("meshes/").unwrap_or(&copy)),
+                        min: omin,
+                        max: omax,
+                    })
+                }
+                Ok(o) => {
+                    orig_note = Some(format!(
+                        "original is not a Fallout 4 mesh (stream {}), not shown",
+                        o.bs_version()
+                    ));
+                    None
+                }
+                Err(e) => {
+                    orig_note = Some(format!("original unreadable: {e:#}"));
+                    None
+                }
+            },
+            Err(_) => {
+                orig_note = Some("no original in --data".into());
+                None
             }
-            Err(_) => None,
         };
-        rows.push(p.clone());
+        rows.push((p.clone(), orig_note));
         pairs.push(testcell::Pair {
             after: testcell::Item {
                 model: paths::to_game(rel),
@@ -1614,11 +1672,12 @@ fn testcell_cmd(a: TestcellArgs) -> Result<()> {
         "note",
     ])?;
     let mut shifted = 0;
-    for ((p, pl), pair) in rows.iter().zip(&placed).zip(&pairs) {
+    for (((p, orig_note), pl), pair) in rows.iter().zip(&placed).zip(&pairs) {
         // How much higher the changed mesh's lowest point sits than the
         // original's, relative to the origin both are placed by.
-        let (shift, note) = match &pair.before {
-            Some(b) => {
+        let (shift, note) = match (&pair.before, orig_note) {
+            (_, Some(n)) => (String::new(), n.clone()),
+            (Some(b), None) => {
                 let shift = pair.after.min[2] - b.min[2];
                 let height = (b.max[2] - b.min[2]).max(1.0);
                 let note = if shift.abs() > (0.05 * height).max(2.0) {
@@ -1634,7 +1693,7 @@ fn testcell_cmd(a: TestcellArgs) -> Result<()> {
                 };
                 (format!("{shift:.1}"), note)
             }
-            None => (String::new(), "no original in --data".into()),
+            (None, None) => (String::new(), "no original in --data".into()),
         };
         w.write_record([
             pl.row.to_string(),

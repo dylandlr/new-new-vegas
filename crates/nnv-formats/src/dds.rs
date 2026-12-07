@@ -733,6 +733,50 @@ impl Image {
         out
     }
 
+    /// Catmull-Rom bicubic resample, for enlarging. Sharper than
+    /// [`Image::resize`]; values are clamped to 0..255.
+    pub fn resize_cubic(&self, width: u32, height: u32) -> Image {
+        if width == self.width && height == self.height {
+            return self.clone();
+        }
+        fn w(t: f32) -> [f32; 4] {
+            let (t2, t3) = (t * t, t * t * t);
+            [
+                -0.5 * t3 + t2 - 0.5 * t,
+                1.5 * t3 - 2.5 * t2 + 1.0,
+                -1.5 * t3 + 2.0 * t2 + 0.5 * t,
+                0.5 * t3 - 0.5 * t2,
+            ]
+        }
+        let (sw, sh) = (self.width.max(1) as f32, self.height.max(1) as f32);
+        let clamp = |v: i64, max: u32| v.clamp(0, max as i64 - 1) as u32;
+        let mut out = Image::filled(width, height, [0, 0, 0, 0]);
+        for y in 0..height {
+            let fy = (y as f32 + 0.5) * sh / height as f32 - 0.5;
+            let y0 = fy.floor();
+            let wy = w(fy - y0);
+            for x in 0..width {
+                let fx = (x as f32 + 0.5) * sw / width as f32 - 0.5;
+                let x0 = fx.floor();
+                let wx = w(fx - x0);
+                let mut acc = [0f32; 4];
+                for (j, wyj) in wy.iter().enumerate() {
+                    let sy = clamp(y0 as i64 - 1 + j as i64, self.height);
+                    for (i, wxi) in wx.iter().enumerate() {
+                        let sx = clamp(x0 as i64 - 1 + i as i64, self.width);
+                        let p = self.get(sx, sy);
+                        let k = wxi * wyj;
+                        for c in 0..4 {
+                            acc[c] += p[c] as f32 * k;
+                        }
+                    }
+                }
+                out.set(x, y, acc.map(|v| v.round().clamp(0.0, 255.0) as u8));
+            }
+        }
+        out
+    }
+
     /// Halve the image with a 2x2 box filter.
     pub fn downsample(&self, mode: MipFilter) -> Image {
         let (nw, nh) = ((self.width / 2).max(1), (self.height / 2).max(1));

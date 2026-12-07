@@ -25,6 +25,7 @@ This repository contains code only, never game files.
 | `nnv convert76` | Converts Fallout 76 materials and textures to Fallout 4 (BGSM v20-22 to v2; `_l` + `_r` to `_s`; metal diffuse darkened) and corrects their lighting against the profile. |
 | `nnv lightfix` | Checks FO4-format materials (Fallout 34 output, ported assets) against the profile and writes fixed copies. With `--meshes`, does the same for meshes whose shaders carry their own lighting values instead of a `.bgsm`, and patches those values in the mesh. |
 | `nnv nif retarget` | Points converted meshes at the converted materials and textures. |
+| `nnv upscale` | Enlarges low-resolution textures: an AI upscaler you supply (such as Real-ESRGAN) for colour maps, bicubic plus renormalizing for normal maps, bicubic for other data maps. |
 | `nnv apply` | Writes the replacements you accepted in the review table into the override mod, at the Fallout 34 paths they replace. Skips skinned meshes unless asked. |
 | `nnv ba2`, `nnv bsa` | List, extract and (BA2 only) pack archives. |
 | `nnv extract` | Copy listed files out of a whole data folder, whichever archive they are in. |
@@ -74,7 +75,10 @@ Not done:
 - Placement fixes. `nnv apply` warns when a replacement's size differs from
   the original by more than 1.5x, but a mesh with a different origin can
   still float or sink; that shows only in game.
-- Texture upscaling and polygon increase (step 4 of the order).
+- Polygon increase (the other half of step 4).
+- AI upscaling quality. `nnv upscale` only runs the program you give it; the
+  default arguments are Real-ESRGAN ncnn-vulkan's (`-i -o -n -s`), so check
+  them against your upscaler's `--help`. Without one it uses bicubic.
 - Collision, animations, LOD.
 
 ## Get `nnv.exe`
@@ -158,6 +162,14 @@ $work = "D:\nnv-work"
 # says where one is missing.
 .\nnv.exe lightfix --meshes --data $fo34 --fallback $fo4 --profile "$work\fo4-profile.json" `
   --out "$work\lightfix-meshes.jsonl" --apply "$work\mod"
+```
+
+Textures that got no replacement can be enlarged last:
+
+```powershell
+# Low-res textures from the inventory, 2x, AI for colour maps:
+.\nnv.exe upscale --data $fo34 --list "$work\inventory\inventory.csv" --out "$work\mod" `
+  --ai-exe "D:\tools\realesrgan\realesrgan-ncnn-vulkan.exe" --report "$work\upscale-report.csv"
 ```
 
 `$work\mod` is the override mod. For testing, copy its folders into the

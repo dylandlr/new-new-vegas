@@ -13,6 +13,7 @@ mod profile;
 mod selftest;
 #[cfg(test)]
 mod testutil;
+mod upscale;
 mod vfs;
 
 use anyhow::{Context, Result, bail};
@@ -85,6 +86,9 @@ enum Cmd {
     Apply(ApplyArgs),
     /// Run every reader against your real game folders and write a report.
     Selftest(SelftestArgs),
+    /// Enlarge low-resolution textures: an AI upscaler for colour maps,
+    /// bicubic for normal and other data maps. Writes to the override mod.
+    Upscale(UpscaleArgs),
 }
 
 #[derive(Args)]
@@ -113,6 +117,40 @@ struct ApplyArgs {
     include_skinned: bool,
     /// Report file.
     #[arg(long, default_value = "apply-report.csv")]
+    report: PathBuf,
+}
+
+#[derive(Args)]
+struct UpscaleArgs {
+    /// Data folder holding the textures (Fallout 34 output).
+    #[arg(long)]
+    data: PathBuf,
+    /// Text file of texture paths, or `inventory.csv` (its low_res textures).
+    #[arg(long)]
+    list: PathBuf,
+    /// The override mod folder.
+    #[arg(long)]
+    out: PathBuf,
+    /// Enlarge by this factor (2 or 4).
+    #[arg(long, default_value_t = 2)]
+    scale: u32,
+    /// Largest edge to produce.
+    #[arg(long, default_value_t = 2048)]
+    max_edge: u32,
+    /// AI upscaler program, e.g. realesrgan-ncnn-vulkan.exe. Bicubic without it.
+    #[arg(long)]
+    ai_exe: Option<PathBuf>,
+    /// Its arguments; {in} and {out} are PNG paths, {scale} is --ai-scale.
+    #[arg(
+        long,
+        default_value = "-i {in} -o {out} -n realesrgan-x4plus -s {scale}"
+    )]
+    ai_args: String,
+    /// The scale the AI model produces.
+    #[arg(long, default_value_t = 4)]
+    ai_scale: u32,
+    /// Report file.
+    #[arg(long, default_value = "upscale-report.csv")]
     report: PathBuf,
 }
 
@@ -409,6 +447,7 @@ fn main() -> Result<()> {
         Cmd::Lightfix(a) => lightfix_cmd(a),
         Cmd::Selftest(a) => selftest_cmd(a),
         Cmd::Apply(a) => apply_cmd(a),
+        Cmd::Upscale(a) => upscale_cmd(a),
     }
 }
 
@@ -1227,5 +1266,60 @@ fn lightfix_meshes(
         "{} meshes scanned, {shaders} inline shaders checked, {patched} patched",
         meshes.len()
     );
+    Ok(())
+}
+
+fn upscale_cmd(a: UpscaleArgs) -> Result<()> {
+    use rayon::prelude::*;
+    let src = open_source(&a.data, None, "fo34", true)?;
+    let list = upscale::read_list(&a.list)?;
+    let work = std::env::temp_dir().join(format!("nnv-upscale-{}", std::process::id()));
+    let opts = upscale::Options {
+        scale: a.scale,
+        max_edge: a.max_edge,
+        external: a.ai_exe.clone().map(|exe| upscale::External {
+            exe,
+            args: a.ai_args.clone(),
+            model_scale: a.ai_scale,
+        }),
+        work: work.clone(),
+    };
+    eprintln!(
+        "{} textures to upscale ({})",
+        list.len(),
+        if opts.external.is_some() {
+            "AI for colour maps"
+        } else {
+            "bicubic"
+        }
+    );
+    // The AI upscaler uses the GPU: one at a time. Bicubic runs in parallel.
+    let rows: Vec<upscale::Row> = if opts.external.is_some() {
+        list.iter()
+            .map(|p| upscale::one(&src, p, &a.out, &opts))
+            .collect()
+    } else {
+        list.par_iter()
+            .map(|p| upscale::one(&src, p, &a.out, &opts))
+            .collect()
+    };
+    std::fs::remove_dir_all(&work).ok();
+    let mut w = csv::Writer::from_path(&a.report)?;
+    w.write_record(["path", "role", "from", "to", "format", "method", "notes"])?;
+    let mut counts: std::collections::BTreeMap<String, usize> = Default::default();
+    for r in &rows {
+        *counts.entry(r.method.clone()).or_insert(0) += 1;
+        w.write_record([
+            r.path.clone(),
+            r.role.clone(),
+            format!("{}x{}", r.from.0, r.from.1),
+            format!("{}x{}", r.to.0, r.to.1),
+            r.format.clone(),
+            r.method.clone(),
+            r.notes.join("; "),
+        ])?;
+    }
+    w.flush()?;
+    eprintln!("{counts:?}; report in {}", a.report.display());
     Ok(())
 }

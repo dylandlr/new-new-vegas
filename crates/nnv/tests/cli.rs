@@ -273,6 +273,15 @@ fn whole_pipeline_on_synthetic_data() {
         "meshes/fallout34/clutter/metalbarrel01.nif",
         &fixtures::fnv_mesh(),
     );
+    put(
+        &fo34,
+        "textures/fallout34/clutter/barrel01_d.dds",
+        &dds(
+            &Image::filled(128, 128, [90, 80, 70, 255]),
+            Format::Bc1,
+            MipFilter::Srgb,
+        ),
+    );
     let inv = dir.join("inventory");
     nnv(&[
         &"inventory",
@@ -294,6 +303,24 @@ fn whole_pipeline_on_synthetic_data() {
             .unwrap()
             .contains("metalbarrel01")
     );
+
+    // --- Upscale the inventory's low-res textures (bicubic: no AI here).
+    let up = dir.join("upscaled");
+    nnv(&[
+        &"upscale",
+        &"--data",
+        &fo34,
+        &"--list",
+        &inv.join("inventory.csv"),
+        &"--out",
+        &up,
+        &"--report",
+        &dir.join("up.csv"),
+    ]);
+    let t =
+        Dds::parse(&std::fs::read(up.join("textures/fallout34/clutter/barrel01_d.dds")).unwrap())
+            .unwrap();
+    assert_eq!((t.info.width, t.info.format), (256, Format::Bc1));
 
     // --- Match it against FO4.
     let m = dir.join("match");

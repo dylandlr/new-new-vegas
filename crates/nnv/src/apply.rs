@@ -94,9 +94,7 @@ pub struct Sources<'a> {
 }
 
 fn write(out: &Path, canonical: &str, bytes: &[u8]) -> Result<()> {
-    let p = out.join(canonical);
-    std::fs::create_dir_all(p.parent().context("path has no folder")?)?;
-    std::fs::write(&p, bytes).with_context(|| p.display().to_string())
+    crate::vfs::write_atomic(out, canonical, bytes)
 }
 
 /// Apply every row. `include_skinned` allows skinned meshes through.
@@ -222,6 +220,10 @@ fn apply_one(
                             .map(|(_, t)| paths::under_root(t, "textures")),
                     );
                 }
+            } else if !src.fo4.is_some_and(|f| f.contains(&mp)) {
+                // Neither the mod nor the game has it: the mesh renders with
+                // a missing material (usually untextured or purple).
+                a.warnings.push(format!("missing material {mp}"));
             }
         }
         for t in wanted {
@@ -319,6 +321,31 @@ mod tests {
         );
         assert!(!out.join("ncr.esp").exists() && !out.join("NCR.esp").exists());
         assert_eq!(done[1].status, "skipped");
+        assert!(
+            !done[0]
+                .warnings
+                .iter()
+                .any(|w| w.contains("missing material")),
+            "{:?}",
+            done[0].warnings
+        );
+
+        // Without the material in the fan-made folder or FO4, say so.
+        std::fs::remove_file(fan.join("materials/clutter/can01.bgsm")).unwrap();
+        let fan_src = DataSource::open("fanmade:98945", &fan, true).unwrap();
+        let src = Sources {
+            fanmade: [("fanmade:98945".to_string(), &fan_src)].into(),
+            ..src
+        };
+        let done = run(&rows[..1], &src, &dir.join("mod2"), false);
+        assert!(
+            done[0]
+                .warnings
+                .iter()
+                .any(|w| w == "missing material materials/clutter/can01.bgsm"),
+            "{:?}",
+            done[0].warnings
+        );
     }
 
     #[test]

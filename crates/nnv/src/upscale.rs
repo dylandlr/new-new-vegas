@@ -212,9 +212,17 @@ pub fn one(src: &DataSource, path: &str, out: &Path, opts: &Options) -> Row {
         let d = Dds::parse(&bytes)?;
         if from_mod {
             // Written by an earlier step (lightfix) or an earlier run.
-            if let Ok(orig) = src.read(path).and_then(|b| Ok(Dds::parse(&b)?))
-                && (d.info.width > orig.info.width || d.info.height > orig.info.height)
-            {
+            let Ok(orig) = src.read(path).and_then(|b| Ok(Dds::parse(&b)?)) else {
+                // Nothing to compare with: upscaling again could double it.
+                row.method = "skipped".into();
+                row.notes.push(
+                    "only the mod folder has a readable copy, so it can't be told whether it \
+                     is already upscaled (move it out of the mod folder to upscale it)"
+                        .into(),
+                );
+                return Ok(());
+            };
+            if d.info.width > orig.info.width || d.info.height > orig.info.height {
                 row.method = "skipped".into();
                 row.notes
                     .push("already upscaled in the mod folder (delete it there to redo)".into());
@@ -276,10 +284,7 @@ pub fn one(src: &DataSource, path: &str, out: &Path, opts: &Options) -> Row {
             _ => MipFilter::Linear,
         };
         let bytes = Dds::encode(&up, f, filter, true)?;
-        let p = out.join(path);
-        std::fs::create_dir_all(p.parent().context("no folder")?)?;
-        std::fs::write(&p, bytes)?;
-        Ok(())
+        crate::vfs::write_atomic(out, path, &bytes)
     })();
     if let Err(e) = res {
         row.method = "failed".into();
@@ -310,15 +315,28 @@ pub fn read_list(p: &Path) -> Result<Vec<String>> {
                 out.push(rec.get(pc).unwrap_or("").to_string());
             }
         }
-        Ok(out)
+        Ok(dedupe(out))
     } else {
-        Ok(std::fs::read_to_string(p)?
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .map(nnv_formats::paths::normalize)
-            .collect())
+        Ok(dedupe(
+            std::fs::read_to_string(p)?
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .map(str::to_string)
+                .collect(),
+        ))
     }
+}
+
+/// Normalized paths in first-seen order, each once: two workers on the
+/// same file would race on its output.
+fn dedupe(paths: Vec<String>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    paths
+        .into_iter()
+        .map(|p| nnv_formats::paths::normalize(&p))
+        .filter(|p| !p.is_empty() && seen.insert(p.clone()))
+        .collect()
 }
 
 #[cfg(test)]
@@ -475,6 +493,48 @@ mod tests {
                 .next()
                 .is_none(),
             "scratch PNGs removed"
+        );
+    }
+
+    #[test]
+    fn mod_only_copies_are_left_alone_and_lists_are_deduplicated() {
+        let dir = tempdir();
+        let game = dir.join("game");
+        std::fs::create_dir_all(&game).unwrap();
+        let out = dir.join("out");
+        let bytes = Dds::encode(
+            &Image::filled(32, 32, [90, 90, 90, 255]),
+            Format::Bc1,
+            MipFilter::Srgb,
+            true,
+        )
+        .unwrap();
+        put(&out, "textures/new/only_d.dds", &bytes);
+        let src = DataSource::open("t", &game, true).unwrap();
+        let opts = Options {
+            scale: 2,
+            max_edge: 4096,
+            external: None,
+            work: dir.join("work"),
+        };
+        let r = one(&src, "textures/new/only_d.dds", &out, &opts);
+        assert_eq!(r.method, "skipped", "{r:?}");
+        assert!(r.notes[0].contains("only the mod folder"), "{r:?}");
+        assert_eq!(
+            std::fs::read(out.join("textures/new/only_d.dds")).unwrap(),
+            bytes,
+            "left as it was"
+        );
+
+        let list = dir.join("list.txt");
+        std::fs::write(
+            &list,
+            "Textures\\A\\B_d.dds\n# note\ntextures/a/b_d.dds\n\ntextures/a/c_d.dds\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_list(&list).unwrap(),
+            ["textures/a/b_d.dds", "textures/a/c_d.dds"]
         );
     }
 }

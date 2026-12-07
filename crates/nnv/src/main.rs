@@ -592,26 +592,7 @@ fn print_json<T: serde::Serialize + ?Sized>(v: &T) -> Result<()> {
 /// renamed into place, so a step reading the mod folder's copy never sees
 /// half a file.
 fn write_out(root: &Path, rel: &str, bytes: &[u8]) -> Result<()> {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static N: AtomicU64 = AtomicU64::new(0);
-    let p = root.join(rel);
-    if let Some(d) = p.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    let name = p
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = p.with_file_name(format!(
-        "{name}.nnv-tmp-{}-{}",
-        std::process::id(),
-        N.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, &p).map_err(|e| {
-        std::fs::remove_file(&tmp).ok();
-        anyhow::Error::from(e).context(format!("writing {}", p.display()))
-    })
+    vfs::write_atomic(root, rel, bytes)
 }
 
 fn ba2_cmd(c: Ba2Cmd) -> Result<()> {

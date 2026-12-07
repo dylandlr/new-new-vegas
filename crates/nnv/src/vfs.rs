@@ -253,6 +253,32 @@ impl DataSource {
 /// earlier run) wrote it there, else from `src`. Steps that change Fallout
 /// 34's files read this way, so their fixes stack instead of each one
 /// starting again from the original. The flag is true for the mod copy.
+/// Write `root/rel` through a temporary file and a rename, so a crash or a
+/// full disk never leaves a half-written file where the game or the next
+/// step would read it.
+pub fn write_atomic(root: &Path, rel: &str, bytes: &[u8]) -> Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let p = root.join(rel);
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = p.with_file_name(format!(
+        "{name}.nnv-tmp-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, &p).map_err(|e| {
+        std::fs::remove_file(&tmp).ok();
+        anyhow::Error::from(e).context(format!("writing {}", p.display()))
+    })
+}
+
 pub fn read_mod_first(out: &Path, src: &DataSource, path: &str) -> Result<(Vec<u8>, bool)> {
     read_mod_first_older(out, src, path, None)
 }

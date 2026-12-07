@@ -187,7 +187,10 @@ $work = "D:\nnv-work"
 # commands below read it. (No language-model pass? Copy matches.csv to
 # matches-reviewed.csv and edit that.)
 
-# Convert the FO76 materials used by the meshes the review picked.
+# Convert the FO76 materials used by the meshes the review picked. When
+# materials share a texture but would change it differently (other _l/_r,
+# smoothness or lighting fix), each gets its own copy, named after the
+# material path (barrel_d.dds -> barrel_<folder>_<material>_d.dds).
 .\nnv.exe convert76 --fo76 $fo76 --meshes "$work\match\matches-reviewed.csv" `
   --profile "$work\fo4-profile.json" --out "$work\mod"
 

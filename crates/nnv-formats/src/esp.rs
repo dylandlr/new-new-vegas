@@ -631,7 +631,10 @@ pub(crate) mod tests {
         let mut cell = Writer::new();
         // Claims 5 references but holds none.
         field(&mut cell, b"XCRI", &[0, 0, 0, 0, 5, 0, 0, 0]);
-        out.extend(group(b"CELL", &record(b"CELL", 0, 0x700, &cell.into_inner())));
+        out.extend(group(
+            b"CELL",
+            &record(b"CELL", 0, 0x700, &cell.into_inner()),
+        ));
         let p = Plugin::parse("Test.esm", &out).unwrap();
         assert_eq!((p.bad_xcri, p.combined_cells), (1, 0));
     }

@@ -12,6 +12,7 @@
 pub mod ba2;
 pub mod bgsm;
 pub mod bsa;
+pub mod collision;
 pub mod dds;
 pub mod error;
 pub mod esp;

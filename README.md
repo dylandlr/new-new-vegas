@@ -30,7 +30,7 @@ This repository contains code only, never game files.
 | `nnv subdivide` | Adds polygons to meshes that got no replacement: rounds curved surfaces and rims, leaves flat faces and boxy shapes alone. |
 | `nnv tangents` | Rebuilds broken tangent frames (missing, zero, swapped or flipped), the usual cause of wrong normal-map lighting on converted meshes. Leaves good ones alone. |
 | `nnv testcell` | Writes `NNVTestCell.esp`: one interior cell with even lighting where every changed mesh stands next to Fallout 34's original, for checking in game. |
-| `nnv apply` | Writes the replacements you accepted in the review table into the override mod, at the Fallout 34 paths they replace. Skips skinned meshes unless asked. |
+| `nnv apply` | Writes the replacements you accepted in the review table into the override mod, at the Fallout 34 paths they replace. Skips skinned meshes unless asked. Gives a replacement without collision the original's, when the sizes match. |
 | `nnv ba2`, `nnv bsa` | List, extract and (BA2 only) pack archives. |
 | `nnv extract` | Copy listed files out of a whole data folder, whichever archive they are in. |
 | `nnv nif info`, `nnv material info`, `nnv material from-json`, `nnv plugin`, `nnv dds` | Inspect single files; edit a material as JSON. |
@@ -113,7 +113,16 @@ Not done:
   Windows) for that step; it keeps the `meshes\...` paths and does not touch
   materials or textures, which is the part `nnv convert76` does. Not tested
   here. Its README says collision is not migrated (`--no-collision`) and that
-  skinned meshes need a target skeleton.
+  skinned meshes need a target skeleton. `nnv apply` makes up for the
+  collision: a replacement without any gets the Fallout 34 original's
+  collision when their sizes are within 1.25x of each other, the original
+  has exactly one Fallout 4 collision object on untransformed nodes, and it
+  has no animation. Otherwise the report says why not. The collision object
+  and its Havok data are copied as they are (the layout checks out on a real
+  FO4 alarm clock moved onto two real helmets), and BSXFlags bits 1, 6 and 7
+  (collision, dynamic, articulated) are carried over; that those are the
+  bits that matter is from nif.xml, not tested in game. `nnv selftest`
+  counts how many game meshes have collision it could reuse.
 - Placement fixes. `nnv apply` warns when a replacement's size differs from
   the original by more than 1.5x, and `nnv testcell` flags a replacement
   whose lowest point sits higher or lower than the original's
@@ -124,7 +133,8 @@ Not done:
 - Polygon increase for LOD shapes (`BSMeshLODTriShape`): the meaning of
   their per-level triangle counts is undocumented, so `nnv subdivide`
   reports and skips them.
-- Collision, animations, LOD.
+- Collision for animated originals or replacements of another size, new
+  collision shapes, animations, LOD.
 
 ## Get `nnv.exe`
 
@@ -203,7 +213,8 @@ $work = "D:\nnv-work"
 
 # Write the accepted replacements (fo4, fo76, fanmade rows of the table)
 # at the Fallout 34 paths. Edit decision/best_path in the CSV first to
-# overrule a proposal.
+# overrule a proposal. Replacements without collision (all FO76 ports) get
+# the original's when it fits; walk into them in the test cell.
 .\nnv.exe apply --matches "$work\match\matches-reviewed.csv" --fo34 $fo34 --fo4 $fo4 `
   --fo76-meshes "$work\fo76-ready" `
   --fanmade "68882=D:\mods\ncr-ranger" "52147=D:\mods\create-a-bot" `

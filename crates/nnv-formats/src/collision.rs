@@ -1,0 +1,358 @@
+//! Reusing a Fallout 4 mesh's collision on another mesh.
+//!
+//! Meshes ported from Fallout 76 come out of the converter without collision
+//! (`--no-collision`), so the player walks through them. When the Fallout 34
+//! original of the same object has Fallout 4 collision, [`take`] lifts it and
+//! [`give`] attaches it to the port's root node.
+//!
+//! Layouts (nif.xml, checked on real FO4 meshes): `bhkNPCollisionObject` is
+//! 14 bytes (target ptr, flags u16, data ref, body id u32); its data is a
+//! `bhkPhysicsSystem` or `bhkRagdollSystem` (u32 size + a self-contained
+//! Havok blob, no refs). The collision ref is the last field of NiAVObject.
+//!
+//! Only the simple, safe case is handled: one collision object in the
+//! original, on the root or on a node reached through untransformed nodes,
+//! in a mesh without animation controllers. Anything else is refused with a
+//! reason, because collision moved to a node with another transform would
+//! sit in the wrong place.
+
+use crate::nif::{Nif, read_net_name, skip_av_object};
+use crate::reader::{Reader, Writer};
+use crate::{Error, Result};
+
+/// BSXFlags bits that describe collision and physics (nif.xml: bit 1 enable
+/// collision / bHavok, bit 6 bDynamic, bit 7 bArticulated). On real FO4
+/// meshes: a movable alarm clock has 0xC2, an animated machine 0x8B.
+pub const BSX_COLLISION_BITS: u32 = 0x2 | 0x40 | 0x80;
+
+/// A collision lifted from a mesh.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Collision {
+    /// `bhkNPCollisionObject` flags.
+    pub flags: u16,
+    /// Body id.
+    pub body_id: u32,
+    /// `bhkPhysicsSystem` or `bhkRagdollSystem`.
+    pub data_type: String,
+    /// Raw body of the data block.
+    pub data: Vec<u8>,
+    /// The original's BSXFlags value, if it had one.
+    pub bsx: Option<u32>,
+}
+
+const NODE_TYPES: &[&str] = &[
+    "NiNode",
+    "BSFadeNode",
+    "BSLeafAnimNode",
+    "BSMultiBoundNode",
+    "BSOrderedNode",
+    "BSValueNode",
+];
+
+fn is_node(nif: &Nif, i: usize) -> bool {
+    NODE_TYPES.contains(&nif.block_type(i))
+}
+
+fn root(nif: &Nif) -> Result<usize> {
+    let mut r = Reader::new(&nif.footer);
+    let n = r.u32()?;
+    let first = if n > 0 { r.i32()? } else { -1 };
+    if first < 0 || first as usize >= nif.blocks.len() || !is_node(nif, first as usize) {
+        return Err(Error::invalid("the root is not a node"));
+    }
+    Ok(first as usize)
+}
+
+/// What a node block holds where: extra-data count, transform start,
+/// collision ref offset, children.
+struct NodeLayout {
+    n_extra: usize,
+    transform: usize,
+    collision: usize,
+    children: Vec<i32>,
+}
+
+fn node_layout(nif: &Nif, i: usize) -> Result<NodeLayout> {
+    let bs = nif.bs_version();
+    let b = &nif.blocks[i];
+    let (_, after_net) = read_net_name(b, bs, nif.block_type(i))?;
+    let mut r = Reader::new(b);
+    r.seek(4)?;
+    let n_extra = r.u32()? as usize;
+    let end = skip_av_object(b, after_net, bs)?;
+    r.seek(end)?;
+    let n = r.u32()? as usize;
+    let mut children = Vec::with_capacity(n.min(4096));
+    for _ in 0..n {
+        children.push(r.i32()?);
+    }
+    Ok(NodeLayout {
+        n_extra,
+        // NiAVObject flags (u32 on FO4) come first.
+        transform: after_net + 4,
+        collision: end - 4,
+        children,
+    })
+}
+
+fn identity_transform(nif: &Nif, i: usize, at: usize) -> Result<bool> {
+    let mut r = Reader::new(&nif.blocks[i]);
+    r.seek(at)?;
+    let mut v = [0f32; 13];
+    for x in &mut v {
+        *x = r.f32()?;
+    }
+    let want = [
+        0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0,
+    ];
+    Ok(v.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-4))
+}
+
+fn read_i32(b: &[u8], at: usize) -> Result<i32> {
+    let mut r = Reader::new(b);
+    r.seek(at)?;
+    r.i32()
+}
+
+fn bsx_block(nif: &Nif, node: usize) -> Result<Option<usize>> {
+    let l = node_layout(nif, node)?;
+    let mut r = Reader::new(&nif.blocks[node]);
+    r.seek(8)?;
+    for _ in 0..l.n_extra {
+        let e = r.i32()?;
+        if e >= 0 && (e as usize) < nif.blocks.len() && nif.block_type(e as usize) == "BSXFlags" {
+            return Ok(Some(e as usize));
+        }
+    }
+    Ok(None)
+}
+
+fn bsx_value(nif: &Nif, block: usize) -> Result<u32> {
+    let mut r = Reader::new(&nif.blocks[block]);
+    r.seek(4)?;
+    r.u32()
+}
+
+/// The collision of a FO4 mesh, if it has one that can be moved to another
+/// mesh's root. `Ok(None)`: no collision at all.
+pub fn take(nif: &Nif) -> Result<Option<Collision>> {
+    if nif.bs_version() != 130 {
+        return Err(Error::invalid("not a Fallout 4 mesh"));
+    }
+    let objects: Vec<usize> = (0..nif.blocks.len())
+        .filter(|&i| nif.block_type(i).starts_with("bhk") && nif.block_type(i).contains("Object"))
+        .collect();
+    match objects.len() {
+        0 => return Ok(None),
+        1 => {}
+        n => return Err(Error::invalid(format!("{n} collision objects"))),
+    }
+    let obj = objects[0];
+    if nif.block_type(obj) != "bhkNPCollisionObject" {
+        return Err(Error::invalid(format!(
+            "{} is not Fallout 4 collision",
+            nif.block_type(obj)
+        )));
+    }
+    if (0..nif.blocks.len()).any(|i| {
+        let t = nif.block_type(i);
+        t.ends_with("Controller") || t == "NiControllerManager"
+    }) {
+        return Err(Error::invalid(
+            "animated mesh: its collision may move with an animated part",
+        ));
+    }
+    let root = root(nif)?;
+    // Walk from the root to the node that holds the collision; every node on
+    // the way must be untransformed.
+    let mut path = vec![root];
+    let mut found = None;
+    let mut stack = vec![(root, 0usize)];
+    let mut seen = vec![false; nif.blocks.len()];
+    while let Some((n, depth)) = stack.pop() {
+        if seen[n] {
+            continue;
+        }
+        seen[n] = true;
+        path.truncate(depth);
+        path.push(n);
+        let l = node_layout(nif, n)?;
+        if read_i32(&nif.blocks[n], l.collision)? == obj as i32 {
+            found = Some(path.clone());
+            break;
+        }
+        for &c in &l.children {
+            if c >= 0 && (c as usize) < nif.blocks.len() && is_node(nif, c as usize) {
+                stack.push((c as usize, depth + 1));
+            }
+        }
+    }
+    let path = found.ok_or_else(|| Error::invalid("the collision object is not on a node"))?;
+    for &n in &path {
+        let l = node_layout(nif, n)?;
+        if !identity_transform(nif, n, l.transform)? {
+            return Err(Error::invalid(
+                "the collision sits under a moved, rotated or scaled node",
+            ));
+        }
+    }
+    let b = &nif.blocks[obj];
+    if b.len() != 14 {
+        return Err(Error::invalid("bhkNPCollisionObject is not 14 bytes"));
+    }
+    let mut r = Reader::new(b);
+    r.i32()?; // target
+    let flags = r.u16()?;
+    let data = r.i32()?;
+    let body_id = r.u32()?;
+    if data < 0 || data as usize >= nif.blocks.len() {
+        return Err(Error::invalid("collision without data"));
+    }
+    let data = data as usize;
+    let data_type = nif.block_type(data).to_string();
+    if !matches!(data_type.as_str(), "bhkPhysicsSystem" | "bhkRagdollSystem") {
+        return Err(Error::invalid(format!("collision data is {data_type}")));
+    }
+    let bsx = match bsx_block(nif, root)? {
+        Some(x) => Some(bsx_value(nif, x)?),
+        None => None,
+    };
+    Ok(Some(Collision {
+        flags,
+        body_id,
+        data_type,
+        data: nif.blocks[data].clone(),
+        bsx,
+    }))
+}
+
+fn add_block(nif: &mut Nif, ty: &str, body: Vec<u8>) -> usize {
+    let t = match nif.block_types.iter().position(|x| x == ty) {
+        Some(t) => t,
+        None => {
+            nif.block_types.push(ty.to_string());
+            nif.block_types.len() - 1
+        }
+    };
+    nif.block_type_index.push(t as u16);
+    nif.blocks.push(body);
+    nif.blocks.len() - 1
+}
+
+/// Attach `c` to the root of a FO4 mesh that has no collision, and carry the
+/// collision bits of BSXFlags over (adding BSXFlags if the mesh has none).
+pub fn give(nif: &mut Nif, c: &Collision) -> Result<()> {
+    if nif.bs_version() != 130 {
+        return Err(Error::invalid("not a Fallout 4 mesh"));
+    }
+    if (0..nif.blocks.len()).any(|i| nif.block_type(i).starts_with("bhk")) {
+        return Err(Error::invalid("the mesh already has collision"));
+    }
+    let root = root(nif)?;
+    let l = node_layout(nif, root)?;
+    if !identity_transform(nif, root, l.transform)? {
+        return Err(Error::invalid("the root node is moved, rotated or scaled"));
+    }
+
+    // BSXFlags first: adding one changes the root's length.
+    if let Some(orig) = c.bsx {
+        match bsx_block(nif, root)? {
+            Some(x) => {
+                let v = bsx_value(nif, x)?;
+                let v = (v & !BSX_COLLISION_BITS) | (orig & BSX_COLLISION_BITS);
+                nif.blocks[x][4..8].copy_from_slice(&v.to_le_bytes());
+            }
+            None => {
+                let name = match nif.strings.iter().position(|s| s == "BSX") {
+                    Some(i) => i,
+                    None => {
+                        nif.strings.push("BSX".into());
+                        nif.strings.len() - 1
+                    }
+                };
+                let mut w = Writer::new();
+                w.u32(name as u32).u32(orig & BSX_COLLISION_BITS);
+                let x = add_block(nif, "BSXFlags", w.into_inner());
+                let b = &mut nif.blocks[root];
+                let at = 8 + 4 * l.n_extra;
+                b[4..8].copy_from_slice(&(l.n_extra as u32 + 1).to_le_bytes());
+                b.splice(at..at, (x as i32).to_le_bytes());
+            }
+        }
+    }
+
+    let data = add_block(nif, &c.data_type, c.data.clone());
+    let mut w = Writer::new();
+    w.i32(root as i32)
+        .u16(c.flags)
+        .i32(data as i32)
+        .u32(c.body_id);
+    let obj = add_block(nif, "bhkNPCollisionObject", w.into_inner());
+    let l = node_layout(nif, root)?;
+    if read_i32(&nif.blocks[root], l.collision)? != -1 {
+        return Err(Error::invalid(
+            "the root already points at a collision object",
+        ));
+    }
+    nif.blocks[root][l.collision..l.collision + 4].copy_from_slice(&(obj as i32).to_le_bytes());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn real(name: &str) -> Option<Nif> {
+        let dir = PathBuf::from(std::env::var_os("NNV_REAL_SAMPLES")?);
+        let b = std::fs::read(dir.join(name)).ok()?;
+        Some(Nif::parse(&b).unwrap())
+    }
+
+    #[test]
+    fn moves_a_real_collision_onto_meshes_without_one() {
+        let Some(clock) = real("tests_tests_FO4_AlarmClock.nif") else {
+            eprintln!("NNV_REAL_SAMPLES not set; skipped");
+            return;
+        };
+        let c = take(&clock)
+            .unwrap()
+            .expect("the alarm clock has collision");
+        assert_eq!((c.flags, c.body_id), (0x80, 0));
+        assert_eq!(c.data_type, "bhkPhysicsSystem");
+        assert_eq!(c.data.len(), 1572);
+        assert_eq!(c.bsx, Some(0xC2));
+
+        // A helmet with BSXFlags 0x200 and no collision.
+        let mut helmet = real("tests_tests_FO4_Helmet.nif").unwrap();
+        assert_eq!(take(&helmet).unwrap(), None);
+        let before = helmet.blocks.len();
+        give(&mut helmet, &c).unwrap();
+        let back = Nif::parse(&helmet.to_bytes()).unwrap();
+        assert_eq!(back.blocks.len(), before + 2);
+        assert!(back.summary().has_collision);
+        let again = take(&back).unwrap().unwrap();
+        assert_eq!(again.data, c.data);
+        assert_eq!(
+            again.bsx,
+            Some(0x200 | 0xC2),
+            "own bits kept, collision bits added"
+        );
+        // The collision object points back at the root.
+        let obj = back.blocks.len() - 1;
+        assert_eq!(read_i32(&back.blocks[obj], 0).unwrap(), 0);
+
+        // A helmet without BSXFlags gets one.
+        let mut gear = real("tests_tests_FO4_HeadGear1.nif").unwrap();
+        give(&mut gear, &c).unwrap();
+        let back = Nif::parse(&gear.to_bytes()).unwrap();
+        assert_eq!(take(&back).unwrap().unwrap().bsx, Some(0xC2));
+        assert_eq!(node_layout(&back, 0).unwrap().n_extra, 2);
+        assert!(give(&mut gear, &c).is_err(), "only once");
+
+        // The cigarette machine is animated: refused, not guessed.
+        let machine = real("tests_tests_FO4_CigaretteMachine.nif").unwrap();
+        let e = take(&machine).unwrap_err().to_string();
+        assert!(e.contains("animated"), "{e}");
+    }
+}

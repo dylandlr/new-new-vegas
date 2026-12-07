@@ -16,7 +16,7 @@
 use crate::vfs::DataSource;
 use anyhow::{Context, Result, bail};
 use nnv_formats::bgsm::Material;
-use nnv_formats::{nif, paths};
+use nnv_formats::{collision, nif, paths};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -175,26 +175,54 @@ fn apply_one(
         );
         return Ok(());
     }
-    if let Some(fo34) = src.fo34
-        && let Some(old) = fo34
-            .read(&d.path)
-            .ok()
-            .and_then(|b| nif::Nif::parse(&b).ok())
-            .and_then(|n| n.summary().size())
+    let original = src
+        .fo34
+        .and_then(|f| f.read(&d.path).ok())
+        .and_then(|b| nif::Nif::parse(&b).ok());
+    let mut ratio = None;
+    if let Some(old) = original.as_ref().and_then(|n| n.summary().size())
         && let Some(new) = s.size()
     {
         let r = new / old.max(1e-3);
+        ratio = Some(r);
         if !(0.67..=1.5).contains(&r) {
             a.warnings.push(format!(
                 "size {new:.0} vs original {old:.0} (x{r:.2}): check placement and scale in game"
             ));
         }
     }
+    let mut bytes = bytes;
     if s.has_collision {
         a.warnings
             .push("has collision from the replacement; the original's collision is gone".into());
     } else {
-        a.warnings.push("no collision in the replacement".into());
+        // FO76 ports come out of Mesh Converter without collision. Reuse the
+        // original's when it is the same size.
+        let msg = match original.as_ref().map(collision::take) {
+            None => "no collision in the replacement".to_string(),
+            Some(Ok(None)) => "no collision (the original has none either)".to_string(),
+            Some(Err(e)) => format!("no collision in the replacement; the original's can't be reused: {e}"),
+            Some(Ok(Some(c))) => match ratio {
+                Some(r) if (0.8..=1.25).contains(&r) => {
+                    let mut n = nif::Nif::parse(&bytes)?;
+                    match collision::give(&mut n, &c) {
+                        Ok(()) => {
+                            bytes = n.to_bytes();
+                            "collision copied from the original: walk into it in the test cell"
+                                .to_string()
+                        }
+                        Err(e) => format!(
+                            "no collision in the replacement; the original's can't be added: {e}"
+                        ),
+                    }
+                }
+                Some(r) => format!(
+                    "no collision in the replacement; the original's is not reused because the sizes differ (x{r:.2})"
+                ),
+                None => "no collision in the replacement; the original's is not reused because the sizes are unknown".to_string(),
+            },
+        };
+        a.warnings.push(msg);
     }
     write(out, &d.path, &bytes)?;
     a.written.push(d.path.clone());
@@ -372,5 +400,50 @@ mod tests {
             "{:?}",
             done[0]
         );
+    }
+
+    /// A FO76 port without collision takes the FO34 original's, which is
+    /// the same size; one of another size does not.
+    #[test]
+    fn ports_without_collision_reuse_the_originals() {
+        let dir = tempdir();
+        let c = collision::Collision {
+            flags: 0x80,
+            body_id: 0,
+            data_type: "bhkPhysicsSystem".into(),
+            data: vec![4, 0, 0, 0, 1, 2, 3, 4],
+            bsx: Some(0xC2),
+        };
+        let mut orig = nif::Nif::parse(&fixtures::fo4_mesh()).unwrap();
+        collision::give(&mut orig, &c).unwrap();
+        put(&dir.join("fo34"), "meshes/can01.nif", &orig.to_bytes());
+        put(&dir.join("fo76"), "meshes/can01.nif", &fixtures::fo4_mesh());
+        let fo34 = DataSource::open("fo34", &dir.join("fo34"), true).unwrap();
+        let fo76 = DataSource::open("fo76", &dir.join("fo76"), true).unwrap();
+        let rows = vec![Decision {
+            path: "meshes/can01.nif".into(),
+            decision: "fo76".into(),
+            source: "fo76".into(),
+            candidate: "meshes/can01.nif".into(),
+        }];
+        let src = Sources {
+            fo34: Some(&fo34),
+            fo4: None,
+            fo76_meshes: Some(&fo76),
+            fanmade: BTreeMap::new(),
+        };
+        let out = dir.join("out");
+        let done = run(&rows, &src, &out, false);
+        assert_eq!(done[0].status, "written", "{:?}", done[0]);
+        assert!(
+            done[0]
+                .warnings
+                .iter()
+                .any(|w| w.starts_with("collision copied from the original")),
+            "{:?}",
+            done[0].warnings
+        );
+        let got = nif::Nif::parse(&std::fs::read(out.join("meshes/can01.nif")).unwrap()).unwrap();
+        assert_eq!(collision::take(&got).unwrap(), Some(c));
     }
 }

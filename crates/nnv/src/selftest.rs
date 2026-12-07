@@ -6,7 +6,7 @@
 
 use crate::vfs::{DataSource, Location};
 use nnv_formats::bgsm::Material;
-use nnv_formats::{dds, esp, geometry, nif, shader};
+use nnv_formats::{collision, dds, esp, geometry, nif, shader};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -156,6 +156,21 @@ fn check_nifs(src: &DataSource, paths: &[&String]) -> NifChecks {
                                 ),
                             });
                         }
+                        // Whether nnv apply could reuse this mesh's collision
+                        // on a port that has none (Fallout 34's meshes are
+                        // the originals it takes it from).
+                        geo.note(match collision::take(&n) {
+                            Ok(None) => "collision: none".to_string(),
+                            Ok(Some(_)) => "collision: reusable".to_string(),
+                            Err(e) => {
+                                let e = e.to_string();
+                                if e.ends_with("collision objects") {
+                                    "collision: several objects".to_string()
+                                } else {
+                                    format!("collision: {e}")
+                                }
+                            }
+                        });
                     }
                 }
                 Err(e) => parse.bad(format!("{p} [{}]: {e:#}", where_from(src, p))),

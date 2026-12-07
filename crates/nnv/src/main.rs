@@ -11,6 +11,7 @@ mod lightfix;
 mod matcher;
 mod profile;
 mod selftest;
+mod subdivide;
 #[cfg(test)]
 mod testutil;
 mod upscale;
@@ -89,6 +90,38 @@ enum Cmd {
     /// Enlarge low-resolution textures: an AI upscaler for colour maps,
     /// bicubic for normal and other data maps. Writes to the override mod.
     Upscale(UpscaleArgs),
+    /// Add polygons to meshes that got no replacement: curved subdivision of
+    /// smooth Fallout 4 static shapes. Writes to the override mod.
+    Subdivide(SubdivideArgs),
+}
+
+#[derive(Args)]
+struct SubdivideArgs {
+    /// Data folder holding the meshes (Fallout 34 output).
+    #[arg(long)]
+    data: PathBuf,
+    /// Text file of mesh paths, or a reviewed `matches.csv` (its `upscale` rows).
+    #[arg(long)]
+    list: PathBuf,
+    /// The override mod folder.
+    #[arg(long)]
+    out: PathBuf,
+    /// Levels; each one multiplies the triangle count by 4.
+    #[arg(long, default_value_t = 1)]
+    levels: u32,
+    /// Leave shapes with more triangles than this alone.
+    #[arg(long, default_value_t = 20_000)]
+    max_triangles: usize,
+    /// Skip shapes whose edges would move less than this fraction of their size.
+    #[arg(long, default_value_t = 0.002)]
+    min_bulge: f32,
+    /// Keep edges straight where the normals at their ends differ by more
+    /// than this many degrees (stops boxes with smoothed corners puffing up).
+    #[arg(long, default_value_t = 40.0)]
+    max_angle: f32,
+    /// Report file.
+    #[arg(long, default_value = "subdivide-report.csv")]
+    report: PathBuf,
 }
 
 #[derive(Args)]
@@ -448,6 +481,7 @@ fn main() -> Result<()> {
         Cmd::Selftest(a) => selftest_cmd(a),
         Cmd::Apply(a) => apply_cmd(a),
         Cmd::Upscale(a) => upscale_cmd(a),
+        Cmd::Subdivide(a) => subdivide_cmd(a),
     }
 }
 
@@ -1321,5 +1355,130 @@ fn upscale_cmd(a: UpscaleArgs) -> Result<()> {
     }
     w.flush()?;
     eprintln!("{counts:?}; report in {}", a.report.display());
+    Ok(())
+}
+
+/// Mesh paths from a text list, or the `upscale` rows of a matches.csv.
+fn subdivide_list(p: &Path) -> Result<Vec<String>> {
+    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv")) {
+        let mut r = csv::Reader::from_path(p)?;
+        let h = r.headers()?.clone();
+        let col = |n: &str| h.iter().position(|x| x == n);
+        let (Some(dc), Some(pc)) = (col("decision"), col("path")) else {
+            bail!("{} lacks decision/path columns", p.display());
+        };
+        let mut out = Vec::new();
+        for rec in r.records() {
+            let rec = rec?;
+            if rec.get(dc) == Some("upscale") {
+                out.push(paths::normalize(rec.get(pc).unwrap_or("")));
+            }
+        }
+        Ok(out)
+    } else {
+        Ok(read_lines(p)?
+            .iter()
+            .map(|l| paths::under_root(l, "meshes"))
+            .collect())
+    }
+}
+
+fn subdivide_cmd(a: SubdivideArgs) -> Result<()> {
+    use rayon::prelude::*;
+    let src = open_source(&a.data, None, "fo34", true)?;
+    let list = subdivide_list(&a.list)?;
+    let opts = subdivide::Options {
+        levels: a.levels,
+        max_triangles: a.max_triangles,
+        min_bulge: a.min_bulge,
+        max_angle: a.max_angle,
+    };
+    eprintln!("{} meshes to check", list.len());
+    let results: Vec<(String, Result<Vec<subdivide::ShapeReport>>)> = list
+        .par_iter()
+        .map(|p| {
+            let r = (|| -> Result<Vec<subdivide::ShapeReport>> {
+                let bytes = src.read(p)?;
+                let mut nif = nif::Nif::parse(&bytes)?;
+                if nif.bs_version() != 130 {
+                    bail!("not a Fallout 4 mesh (stream {})", nif.bs_version());
+                }
+                let rep = subdivide::mesh(&mut nif, &opts);
+                if rep.iter().any(|r| r.skipped.is_none()) {
+                    write_out(&a.out, p, &nif.to_bytes())?;
+                }
+                Ok(rep)
+            })();
+            (p.clone(), r)
+        })
+        .collect();
+    let mut w = csv::Writer::from_path(&a.report)?;
+    w.write_record([
+        "path",
+        "block",
+        "kind",
+        "vertices_before",
+        "vertices_after",
+        "triangles_before",
+        "triangles_after",
+        "curved_edges",
+        "straight_edges",
+        "wide_edges",
+        "max_bulge",
+        "result",
+    ])?;
+    let (mut meshes, mut shapes, mut skipped) = (0, 0, 0);
+    for (p, r) in &results {
+        match r {
+            Err(e) => {
+                skipped += 1;
+                w.write_record([
+                    p.as_str(),
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    &format!("error: {e:#}"),
+                ])?;
+            }
+            Ok(rep) => {
+                if rep.iter().any(|r| r.skipped.is_none()) {
+                    meshes += 1;
+                }
+                for s in rep {
+                    if s.skipped.is_none() {
+                        shapes += 1;
+                    } else {
+                        skipped += 1;
+                    }
+                    w.write_record([
+                        p.clone(),
+                        s.block.to_string(),
+                        s.kind.clone(),
+                        s.before.0.to_string(),
+                        s.after.0.to_string(),
+                        s.before.1.to_string(),
+                        s.after.1.to_string(),
+                        s.curved_edges.to_string(),
+                        s.straight_edges.to_string(),
+                        s.wide_edges.to_string(),
+                        format!("{:.4}", s.max_bulge),
+                        s.skipped.clone().unwrap_or_else(|| "subdivided".into()),
+                    ])?;
+                }
+            }
+        }
+    }
+    w.flush()?;
+    eprintln!(
+        "{meshes} meshes written ({shapes} shapes subdivided, {skipped} shapes or files skipped); report in {}",
+        a.report.display()
+    );
     Ok(())
 }

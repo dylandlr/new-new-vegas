@@ -322,6 +322,52 @@ fn whole_pipeline_on_synthetic_data() {
             .unwrap();
     assert_eq!((t.info.width, t.info.format), (256, Format::Bc1));
 
+    // --- Polygon increase on a FO4-format barrel; an FNV-era mesh is
+    // reported, not touched. (Own folder, so the match below sees one mesh.)
+    let fo34b = dir.join("fo34-sub");
+    put(
+        &fo34b,
+        "meshes/fallout34/clutter/barrel02.nif",
+        &fixtures::fo4_cylinder(12),
+    );
+    put(
+        &fo34b,
+        "meshes/fallout34/clutter/metalbarrel01.nif",
+        &fixtures::fnv_mesh(),
+    );
+    let sub_list = dir.join("subdivide.txt");
+    std::fs::write(
+        &sub_list,
+        "fallout34\\clutter\\barrel02.nif\nmeshes\\fallout34\\clutter\\metalbarrel01.nif\n",
+    )
+    .unwrap();
+    let sub = dir.join("subdivided");
+    let sub_report = dir.join("subdivide.csv");
+    nnv(&[
+        &"subdivide",
+        &"--data",
+        &fo34b,
+        &"--list",
+        &sub_list,
+        &"--out",
+        &sub,
+        &"--report",
+        &sub_report,
+    ]);
+    let n = nnv_formats::nif::Nif::parse(
+        &std::fs::read(sub.join("meshes/fallout34/clutter/barrel02.nif")).unwrap(),
+    )
+    .unwrap();
+    let s = nnv_formats::geometry::parse(&n, 1).unwrap();
+    assert_eq!(s.triangles.len(), 48 * 4);
+    let report = std::fs::read_to_string(&sub_report).unwrap();
+    assert!(report.contains(",subdivided"), "{report}");
+    assert!(report.contains("not a Fallout 4 mesh"), "{report}");
+    assert!(
+        !sub.join("meshes/fallout34/clutter/metalbarrel01.nif")
+            .exists()
+    );
+
     // --- Match it against FO4.
     let m = dir.join("match");
     nnv(&[&"match", &"--data", &fo34, &"--fo4", &fo4, &"--out", &m]);

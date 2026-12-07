@@ -26,6 +26,7 @@ This repository contains code only, never game files.
 | `nnv lightfix` | Checks FO4-format materials (Fallout 34 output, ported assets) against the profile and writes fixed copies. With `--meshes`, does the same for meshes whose shaders carry their own lighting values instead of a `.bgsm`, and patches those values in the mesh. |
 | `nnv nif retarget` | Points converted meshes at the converted materials and textures. |
 | `nnv upscale` | Enlarges low-resolution textures: an AI upscaler you supply (such as Real-ESRGAN) for colour maps, bicubic plus renormalizing for normal maps, bicubic for other data maps. |
+| `nnv subdivide` | Adds polygons to meshes that got no replacement: rounds curved surfaces and rims, leaves flat faces and boxy shapes alone. |
 | `nnv apply` | Writes the replacements you accepted in the review table into the override mod, at the Fallout 34 paths they replace. Skips skinned meshes unless asked. |
 | `nnv ba2`, `nnv bsa` | List, extract and (BA2 only) pack archives. |
 | `nnv extract` | Copy listed files out of a whole data folder, whichever archive they are in. |
@@ -48,7 +49,8 @@ Verified:
   extracts byte for byte; the BA2 texture rebuilt from its chunks matches the
   loose original exactly.
 - Real FO4 `.bgsm`/`.bgem` files (7) and FO4 and FNV meshes (7) from public
-  NIF test sets parse and write back byte for byte.
+  NIF test sets parse and write back byte for byte, and so does the vertex
+  and triangle data of all 6 shapes in the 4 FO4 meshes (3 of them skinned).
 
 Not verified yet (needs your game files; `nnv selftest` checks most of it):
 - Anything from Fallout 76: meshes, materials, archives.
@@ -61,6 +63,10 @@ Not verified yet (needs your game files; `nnv selftest` checks most of it):
   `nnv selftest` checks it on many more.
 - How converted FO76 assets look in game. The conversion formulas are a
   reasoned starting point (see below), not tuned against screenshots.
+- How subdivided meshes look in game. On two real FO4 meshes the output
+  parses, writes back, and looks right in an offline render (a rounder
+  alarm-clock top and cigarette-machine drum, panels and screen outline
+  unchanged), but nobody has looked at it under the game's lighting.
 - Match quality on real names. Matching is by file and editor-ID names, so it
   finds `MetalBarrel01` for `NVMetalBarrel01` but cannot know that two
   differently named objects look alike.
@@ -75,10 +81,11 @@ Not done:
 - Placement fixes. `nnv apply` warns when a replacement's size differs from
   the original by more than 1.5x, but a mesh with a different origin can
   still float or sink; that shows only in game.
-- Polygon increase (the other half of step 4).
 - AI upscaling quality. `nnv upscale` only runs the program you give it; the
   default arguments are Real-ESRGAN ncnn-vulkan's (`-i -o -n -s`), so check
   them against your upscaler's `--help`. Without one it uses bicubic.
+- Polygon increase for skinned meshes (armour, bodies, creatures), LOD
+  shapes and segmented shapes: `nnv subdivide` reports and skips them.
 - Collision, animations, LOD.
 
 ## Get `nnv.exe`
@@ -164,13 +171,34 @@ $work = "D:\nnv-work"
   --out "$work\lightfix-meshes.jsonl" --apply "$work\mod"
 ```
 
-Textures that got no replacement can be enlarged last:
+Textures and meshes that got no replacement are improved last:
 
 ```powershell
 # Low-res textures from the inventory, 2x, AI for colour maps:
 .\nnv.exe upscale --data $fo34 --list "$work\inventory\inventory.csv" --out "$work\mod" `
   --ai-exe "D:\tools\realesrgan\realesrgan-ncnn-vulkan.exe" --report "$work\upscale-report.csv"
+
+# More polygons for the meshes the review left at "upscale":
+.\nnv.exe subdivide --data $fo34 --list "$work\match\matches.csv" --out "$work\mod" `
+  --report "$work\subdivide-report.csv"
 ```
+
+How `nnv subdivide` works: each level (`--levels`, default 1) splits every
+triangle into four. New points on smooth edges sit on the curve the
+neighbouring normals describe (PN triangles); on hard edges such as a can's
+rim they follow the rim. Flat faces stay flat, and a shape where nothing
+would move is left alone rather than made heavier. Edges that would turn by
+more than `--max-angle` (40 degrees) stay straight, because those are
+usually box corners with smoothed shading, and curving them puffs panels
+into pillows. Only plain static shapes (`BSTriShape`) are changed;
+collision stays as it was. The report lists every shape, what moved, and
+why a shape was skipped.
+
+Precombined meshes: Fallout 4 draws objects that are part of a cell's
+[precombined meshes](https://falloutck.uesp.net/wiki/Precombined_References)
+from the files under `meshes\precombined\`, not from the object's own mesh,
+so a replaced or subdivided mesh does not show on those objects until the
+precombines are rebuilt. Not checked yet: whether Fallout 34 ships any.
 
 `$work\mod` is the override mod. For testing, copy its folders into the
 Fallout 4 `Data` folder as loose files; Fallout 4 only lets loose files
@@ -223,6 +251,8 @@ uses one `_s` map: specular level in red, gloss in green.
 | Plugins | xEdit record definitions |
 | DDS | Microsoft DirectX documentation |
 | FO76 material model | fo76utils |
+| Mesh vertex data (`BSVertexDesc`, `BSVertexData`) | niftools `nif.xml` |
+| Curved subdivision | PN triangles (Vlachos, Peters, Boyd, Mitchell, 2001) |
 
 ## Tests
 

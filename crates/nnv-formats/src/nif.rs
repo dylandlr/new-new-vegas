@@ -573,7 +573,7 @@ struct Geometry {
 }
 
 /// NiObjectNET: returns (name string index, offset after the object).
-fn read_net_name(b: &[u8], bs: u32, ty: &str) -> Result<(u32, usize)> {
+pub(crate) fn read_net_name(b: &[u8], bs: u32, ty: &str) -> Result<(u32, usize)> {
     let mut r = Reader::new(b);
     if ty == "BSLightingShaderProperty" && (83..=139).contains(&bs) {
         r.u32()?; // shader type
@@ -590,7 +590,7 @@ fn read_net_name(b: &[u8], bs: u32, ty: &str) -> Result<(u32, usize)> {
 }
 
 /// NiAVObject after NiObjectNET; returns the offset after it.
-fn skip_av_object(b: &[u8], start: usize, bs: u32) -> Result<usize> {
+pub(crate) fn skip_av_object(b: &[u8], start: usize, bs: u32) -> Result<usize> {
     let mut r = Reader::new(b);
     r.seek(start)?;
     if bs > 26 {

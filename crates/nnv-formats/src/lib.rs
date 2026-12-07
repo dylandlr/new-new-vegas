@@ -17,6 +17,7 @@ pub mod error;
 pub mod esp;
 #[doc(hidden)]
 pub mod fixtures;
+pub mod geometry;
 pub mod nif;
 pub mod paths;
 pub mod reader;

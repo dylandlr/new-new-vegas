@@ -118,10 +118,14 @@ Not done:
   collision when their sizes are within 1.25x of each other, their centres
   are within a quarter of that size of each other, the original
   has exactly one Fallout 4 collision object on untransformed nodes, and it
-  has no animation. Otherwise the report says why not. The collision object
+  has no animation, and neither has the replacement. Sizes and centres are
+  measured where the shapes are drawn (through node offsets and scales;
+  meshes with rotated parts are not compared). Otherwise the report says
+  why not. The collision object
   and its Havok data are copied as they are (the layout checks out on a real
   FO4 alarm clock moved onto two real helmets), and BSXFlags bits 1, 6 and 7
-  (collision, dynamic, articulated) are carried over; that those are the
+  (collision, dynamic, articulated) are carried over (bit 1 is set when the
+  original has no BSXFlags); that those are the
   bits that matter is from nif.xml, not tested in game. `nnv selftest`
   counts how many game meshes have collision it could reuse.
 - Placement fixes. `nnv apply` warns when a replacement's size differs from

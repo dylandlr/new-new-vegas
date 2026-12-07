@@ -402,10 +402,17 @@ fn material_rel(material: &str) -> String {
     p.strip_suffix(".bgsm").unwrap_or(p).to_string()
 }
 
-/// A material's path as a file-name tag (`materials/a/b.bgsm` -> `a_b`),
-/// for textures that must be told apart per material.
+/// A tag for textures that must be told apart per material: the material's
+/// name and a hash of its whole path (`materials/a/b.bgsm` -> `b_1c2d3e4f`),
+/// so materials of the same name in other folders never share it.
 fn material_tag(material: &str) -> String {
-    material_rel(material).replace('/', "_")
+    let rel = material_rel(material);
+    let name = rel.rsplit('/').next().unwrap_or(&rel);
+    // FNV-1a, 32 bit: stable across runs and platforms.
+    let h = rel.bytes().fold(0x811c_9dc5u32, |h, b| {
+        (h ^ b as u32).wrapping_mul(0x0100_0193)
+    });
+    format!("{name}_{h:08x}")
 }
 
 /// `dir/x_d.dds` with `suffix` "_d" and tag `t` -> `dir/x_t_d.dds`.
@@ -588,7 +595,7 @@ pub fn run(
     // inputs: a diffuse darkened by other _l/_r maps or another class's
     // lighting fix, a _s map from other textures or smoothness. Those get a
     // name per material, so no material shows another's result.
-    let mut d_users: BTreeMap<String, BTreeSet<(String, String, String)>> = BTreeMap::new();
+    let mut d_users: BTreeMap<String, BTreeSet<(String, String, String, u32)>> = BTreeMap::new();
     let mut s_users: BTreeMap<String, BTreeSet<(String, String, String, u32)>> = BTreeMap::new();
     for m in materials {
         if let Ok(Material::Bgsm(b)) = src.read(m).and_then(|b| Ok(Material::parse(&b)?)) {
@@ -602,10 +609,12 @@ pub fn run(
                 Some(_) => classify::material_class(m).0.to_string(),
                 None => String::new(),
             };
-            d_users
-                .entry(d.clone())
-                .or_default()
-                .insert((l.clone(), r.clone(), class));
+            d_users.entry(d.clone()).or_default().insert((
+                l.clone(),
+                r.clone(),
+                class,
+                b.smoothness.to_bits(),
+            ));
             s_users
                 .entry(s_name_for(m, &b))
                 .or_default()
@@ -950,21 +959,31 @@ mod tests {
             }
         }
         let written = |i: usize| rows[i].written.clone();
+        let (ta, tb) = (
+            material_tag("materials/a/barrel.bgsm"),
+            material_tag("materials/b/barrel.bgsm"),
+        );
+        assert!(ta.starts_with("barrel_") && ta != tb, "{ta} {tb}");
         assert!(
-            written(0).contains(&"textures/nnv76/shared/barrel_a_barrel_s.dds".to_string()),
+            written(0).contains(&format!("textures/nnv76/shared/barrel_{ta}_s.dds")),
             "{:?}",
             written(0)
         );
         assert!(
-            written(1).contains(&"textures/nnv76/shared/barrel_b_barrel_s.dds".to_string()),
+            written(1).contains(&format!("textures/nnv76/shared/barrel_{tb}_s.dds")),
             "{:?}",
             written(1)
         );
         // The metal one darkens the diffuse, under a name of its own.
         assert!(
-            written(0).contains(&"textures/nnv76/shared/barrel_a_barrel_d.dds".to_string()),
+            written(0).contains(&format!("textures/nnv76/shared/barrel_{ta}_d.dds")),
             "{:?}",
             written(0)
+        );
+        // Folder separators can't make two tags equal.
+        assert_ne!(
+            material_tag("materials/a/b_c.bgsm"),
+            material_tag("materials/a_b/c.bgsm")
         );
         assert!(
             written(2).contains(&"textures/nnv76/c/plain_s.dds".to_string()),

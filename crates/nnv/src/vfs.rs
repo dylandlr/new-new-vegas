@@ -249,10 +249,6 @@ impl DataSource {
     }
 }
 
-/// Read `path` from the mod folder `out` when an earlier step (or an
-/// earlier run) wrote it there, else from `src`. Steps that change Fallout
-/// 34's files read this way, so their fixes stack instead of each one
-/// starting again from the original. The flag is true for the mod copy.
 /// Write `root/rel` through a temporary file and a rename, so a crash or a
 /// full disk never leaves a half-written file where the game or the next
 /// step would read it.
@@ -279,6 +275,10 @@ pub fn write_atomic(root: &Path, rel: &str, bytes: &[u8]) -> Result<()> {
     })
 }
 
+/// Read `path` from the mod folder `out` when an earlier step (or an
+/// earlier run) wrote it there, else from `src`. Steps that change Fallout
+/// 34's files read this way, so their fixes stack instead of each one
+/// starting again from the original. The flag is true for the mod copy.
 pub fn read_mod_first(out: &Path, src: &DataSource, path: &str) -> Result<(Vec<u8>, bool)> {
     read_mod_first_older(out, src, path, None)
 }

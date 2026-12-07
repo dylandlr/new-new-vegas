@@ -145,15 +145,15 @@ fn token_matches(token: &str, key: &str, not_inside: &[String]) -> bool {
     if key.len() < 6 || !token.contains(key) {
         return false;
     }
-    let mut rest = token.to_string();
+    let mut rest = token.to_lowercase();
     for w in ORDINARY_WORDS
         .iter()
-        .copied()
-        .chain(not_inside.iter().map(String::as_str))
+        .map(|w| w.to_string())
+        .chain(not_inside.iter().map(|w| w.to_lowercase()))
     {
-        rest = rest.replace(w, " ");
+        rest = rest.replace(&w, " ");
     }
-    rest.contains(key)
+    rest.contains(&key.to_lowercase())
 }
 
 /// Which gap groups a token list falls into.

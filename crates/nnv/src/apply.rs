@@ -97,10 +97,26 @@ fn write(out: &Path, canonical: &str, bytes: &[u8]) -> Result<()> {
     crate::vfs::write_atomic(out, canonical, bytes)
 }
 
+/// Whether the game will find `path` without the mod: in Fallout 4's or
+/// Fallout 34's data.
+fn in_game(src: &Sources, path: &str) -> bool {
+    src.fo4.is_some_and(|f| f.contains(path)) || src.fo34.is_some_and(|f| f.contains(path))
+}
+
 /// How far apart the centres of two meshes' bounds are, as a fraction of
 /// the larger one's size.
-fn offset(a: Option<&nif::Summary>, b: &nif::Summary) -> Option<f32> {
-    let (a, b) = (a?.bounds?, b.bounds?);
+/// How two meshes' placed bounds compare: (size ratio b/a, distance between
+/// the centres as a fraction of the larger size).
+fn fit(a: [f32; 6], b: [f32; 6]) -> Option<(f32, f32)> {
+    let edge = |x: [f32; 6]| (0..3).map(|k| x[k + 3] - x[k]).fold(0f32, f32::max);
+    let (ea, eb) = (edge(a), edge(b));
+    if ea <= 0.0 || eb <= 0.0 {
+        return None;
+    }
+    Some((eb / ea, offset(a, b)?))
+}
+
+fn offset(a: [f32; 6], b: [f32; 6]) -> Option<f32> {
     let size = (0..3)
         .map(|k| (a[k + 3] - a[k]).max(b[k + 3] - b[k]))
         .fold(0f32, f32::max);
@@ -197,13 +213,10 @@ fn apply_one(
         .fo34
         .and_then(|f| f.read(&d.path).ok())
         .and_then(|b| nif::Nif::parse(&b).ok());
-    let orig_summary = original.as_ref().map(|n| n.summary());
-    let mut ratio = None;
-    if let Some(old) = orig_summary.as_ref().and_then(|o| o.size())
+    if let Some(old) = original.as_ref().and_then(|n| n.summary().size())
         && let Some(new) = s.size()
     {
         let r = new / old.max(1e-3);
-        ratio = Some(r);
         if !(0.67..=1.5).contains(&r) {
             a.warnings.push(format!(
                 "size {new:.0} vs original {old:.0} (x{r:.2}): check placement and scale in game"
@@ -220,14 +233,23 @@ fn apply_one(
         let msg = match original.as_ref().map(collision::take) {
             None => "no collision in the replacement".to_string(),
             Some(Ok(None)) => "no collision (the original has none either)".to_string(),
-            Some(Err(e)) => format!("no collision in the replacement; the original's can't be reused: {e}"),
-            Some(Ok(Some(c))) => match (ratio, offset(orig_summary.as_ref(), &s)) {
-                (_, Some(off)) if off > 0.25 => format!(
+            Some(Err(e)) => {
+                format!("no collision in the replacement; the original's can't be reused: {e}")
+            }
+            // Bounds through the node transforms: shapes under a moved
+            // node must be compared where they are drawn.
+            Some(Ok(Some(c))) => match original
+                .as_ref()
+                .and_then(collision::placed_bounds)
+                .zip(collision::placed_bounds(&nif::Nif::parse(&bytes)?))
+                .and_then(|(o, n)| fit(o, n))
+            {
+                Some((_, off)) if off > 0.25 => format!(
                     "no collision in the replacement; the original's is not reused because the \
                      two sit differently around their origin (centres {:.0}% of the size apart)",
                     off * 100.0
                 ),
-                (Some(r), _) if (0.8..=1.25).contains(&r) => {
+                Some((r, _)) if (0.8..=1.25).contains(&r) => {
                     let mut n = nif::Nif::parse(&bytes)?;
                     match collision::give(&mut n, &c) {
                         Ok(()) => {
@@ -240,10 +262,12 @@ fn apply_one(
                         ),
                     }
                 }
-                (Some(r), _) => format!(
+                Some((r, _)) => format!(
                     "no collision in the replacement; the original's is not reused because the sizes differ (x{r:.2})"
                 ),
-                (None, _) => "no collision in the replacement; the original's is not reused because the sizes are unknown".to_string(),
+                None => "no collision in the replacement; the original's is not reused because \
+                         the sizes are unknown (rotated parts, or no bounds)"
+                    .to_string(),
             },
         };
         a.warnings.push(msg);
@@ -272,7 +296,7 @@ fn apply_one(
                             .map(|(_, t)| paths::under_root(t, "textures")),
                     );
                 }
-            } else if !src.fo4.is_some_and(|f| f.contains(&mp)) {
+            } else if !in_game(src, &mp) {
                 // Neither the mod nor the game has it: the mesh renders with
                 // a missing material (usually untextured or purple).
                 a.warnings.push(format!("missing material {mp}"));
@@ -290,8 +314,7 @@ fn apply_one(
                     }
                 }
                 Err(_) => {
-                    let in_fo4 = src.fo4.is_some_and(|f| f.contains(&t));
-                    if !in_fo4 {
+                    if !in_game(src, &t) {
                         a.warnings.push(format!("missing texture {t}"));
                     }
                 }
@@ -492,5 +515,26 @@ mod tests {
         );
         let got = nif::Nif::parse(&std::fs::read(out.join("meshes/can01.nif")).unwrap()).unwrap();
         assert_eq!(collision::take(&got).unwrap(), None);
+
+        // Same local bounds, but the shape itself is moved 20 units up:
+        // compared where it is drawn, it doesn't fit either.
+        let mut moved = nif::Nif::parse(&fixtures::fo4_mesh()).unwrap();
+        moved.blocks[1][24..28].copy_from_slice(&20f32.to_le_bytes());
+        assert_eq!(moved.summary().bounds, orig.summary().bounds);
+        put(&dir.join("fo76"), "meshes/can01.nif", &moved.to_bytes());
+        let fo76 = DataSource::open("fo76", &dir.join("fo76"), true).unwrap();
+        let src = Sources {
+            fo76_meshes: Some(&fo76),
+            ..src
+        };
+        let done = run(&rows, &src, &dir.join("out3"), false);
+        assert!(
+            done[0]
+                .warnings
+                .iter()
+                .any(|w| w.contains("sit differently around their origin")),
+            "{:?}",
+            done[0].warnings
+        );
     }
 }

@@ -49,8 +49,89 @@ const NODE_TYPES: &[&str] = &[
     "BSValueNode",
 ];
 
+const SHAPE_TYPES: &[&str] = &[
+    "BSTriShape",
+    "BSSubIndexTriShape",
+    "BSMeshLODTriShape",
+    "BSDynamicTriShape",
+];
+
 fn is_node(nif: &Nif, i: usize) -> bool {
     NODE_TYPES.contains(&nif.block_type(i))
+}
+
+fn is_animated(nif: &Nif) -> bool {
+    (0..nif.blocks.len()).any(|i| {
+        let t = nif.block_type(i);
+        t.ends_with("Controller") || t == "NiControllerManager"
+    })
+}
+
+/// Translation, rotation (row by row) and scale of a node or shape.
+fn transform(nif: &Nif, i: usize) -> Result<([f32; 3], [f32; 9], f32)> {
+    let (_, after_net) = read_net_name(&nif.blocks[i], nif.bs_version(), nif.block_type(i))?;
+    let mut r = Reader::new(&nif.blocks[i]);
+    r.seek(after_net + 4)?; // NiAVObject flags (u32 on FO4)
+    let t = r.vec3()?;
+    let mut m = [0f32; 9];
+    for x in &mut m {
+        *x = r.f32()?;
+    }
+    Ok((t, m, r.f32()?))
+}
+
+fn rotation_is_identity(m: &[f32; 9]) -> bool {
+    let want = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    m.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-4)
+}
+
+/// Bounds `[min x, min y, min z, max x, max y, max z]` of a FO4 mesh's
+/// shapes in root space: each shape's bounding sphere, moved and scaled by
+/// the nodes above it. `None` when a node or shape is rotated (which way
+/// round the stored rotation applies is not something to guess at here), or
+/// no shape has a bounding sphere (skinned shapes store radius 0).
+pub fn placed_bounds(nif: &Nif) -> Option<[f32; 6]> {
+    let root = root(nif).ok()?;
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    let mut seen = vec![false; nif.blocks.len()];
+    let mut stack = vec![(root, [0f32; 3], 1f32)];
+    while let Some((i, pt, ps)) = stack.pop() {
+        if std::mem::replace(&mut seen[i], true) {
+            continue;
+        }
+        let (t, m, s) = transform(nif, i).ok()?;
+        if !rotation_is_identity(&m) {
+            return None;
+        }
+        let wt = [0, 1, 2].map(|k| pt[k] + ps * t[k]);
+        let ws = ps * s;
+        if is_node(nif, i) {
+            for c in node_layout(nif, i).ok()?.children {
+                if c >= 0 && (c as usize) < nif.blocks.len() {
+                    let c = c as usize;
+                    if is_node(nif, c) || SHAPE_TYPES.contains(&nif.block_type(c)) {
+                        stack.push((c, wt, ws));
+                    }
+                }
+            }
+        } else {
+            let b = &nif.blocks[i];
+            let (_, after_net) = read_net_name(b, nif.bs_version(), nif.block_type(i)).ok()?;
+            let at = skip_av_object(b, after_net, nif.bs_version()).ok()?;
+            let mut r = Reader::new(b);
+            r.seek(at).ok()?;
+            let c = r.vec3().ok()?;
+            let radius = r.f32().ok()?;
+            if radius.is_finite() && radius > 0.0 {
+                for k in 0..3 {
+                    let wc = wt[k] + ws * c[k];
+                    lo[k] = lo[k].min(wc - ws * radius);
+                    hi[k] = hi[k].max(wc + ws * radius);
+                }
+            }
+        }
+    }
+    (lo[0] <= hi[0]).then_some([lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]])
 }
 
 fn root(nif: &Nif) -> Result<usize> {
@@ -154,10 +235,7 @@ pub fn take(nif: &Nif) -> Result<Option<Collision>> {
             nif.block_type(obj)
         )));
     }
-    if (0..nif.blocks.len()).any(|i| {
-        let t = nif.block_type(i);
-        t.ends_with("Controller") || t == "NiControllerManager"
-    }) {
+    if is_animated(nif) {
         return Err(Error::invalid(
             "animated mesh: its collision may move with an animated part",
         ));
@@ -241,6 +319,8 @@ fn add_block(nif: &mut Nif, ty: &str, body: Vec<u8>) -> usize {
 
 /// Attach `c` to the root of a FO4 mesh that has no collision, and carry the
 /// collision bits of BSXFlags over (adding BSXFlags if the mesh has none).
+/// When the original had no BSXFlags, bit 1 (collision) is set: both real
+/// FO4 meshes with collision checked have it. Nothing changes on error.
 pub fn give(nif: &mut Nif, c: &Collision) -> Result<()> {
     if nif.bs_version() != 130 {
         return Err(Error::invalid("not a Fallout 4 mesh"));
@@ -248,14 +328,25 @@ pub fn give(nif: &mut Nif, c: &Collision) -> Result<()> {
     if (0..nif.blocks.len()).any(|i| nif.block_type(i).starts_with("bhk")) {
         return Err(Error::invalid("the mesh already has collision"));
     }
+    if is_animated(nif) {
+        return Err(Error::invalid(
+            "animated mesh: a fixed collision would not follow its moving parts",
+        ));
+    }
     let root = root(nif)?;
     let l = node_layout(nif, root)?;
     if !identity_transform(nif, root, l.transform)? {
         return Err(Error::invalid("the root node is moved, rotated or scaled"));
     }
+    if read_i32(&nif.blocks[root], l.collision)? != -1 {
+        return Err(Error::invalid(
+            "the root already points at a collision object",
+        ));
+    }
 
     // BSXFlags first: adding one changes the root's length.
-    if let Some(orig) = c.bsx {
+    {
+        let orig = c.bsx.unwrap_or(0x2);
         match bsx_block(nif, root)? {
             Some(x) => {
                 let v = bsx_value(nif, x)?;
@@ -289,11 +380,6 @@ pub fn give(nif: &mut Nif, c: &Collision) -> Result<()> {
         .u32(c.body_id);
     let obj = add_block(nif, "bhkNPCollisionObject", w.into_inner());
     let l = node_layout(nif, root)?;
-    if read_i32(&nif.blocks[root], l.collision)? != -1 {
-        return Err(Error::invalid(
-            "the root already points at a collision object",
-        ));
-    }
     nif.blocks[root][l.collision..l.collision + 4].copy_from_slice(&(obj as i32).to_le_bytes());
     Ok(())
 }
@@ -350,9 +436,44 @@ mod tests {
         assert_eq!(node_layout(&back, 0).unwrap().n_extra, 2);
         assert!(give(&mut gear, &c).is_err(), "only once");
 
+        // Placed bounds: the clock's single shape hangs off the root, so
+        // they are its own bounds.
+        assert_eq!(placed_bounds(&clock), clock.summary().bounds);
+
         // The cigarette machine is animated: refused, not guessed.
         let machine = real("tests_tests_FO4_CigaretteMachine.nif").unwrap();
         let e = take(&machine).unwrap_err().to_string();
         assert!(e.contains("animated"), "{e}");
+        // Its drum (scale 0.85) sits under a node moved (0, -14.8, 27.7);
+        // moved there, its sphere stays inside the body's, so the placed
+        // bounds are the body's.
+        assert_eq!(placed_bounds(&machine), machine.summary().bounds);
+    }
+
+    #[test]
+    fn give_refuses_animated_meshes_and_changes_nothing_then() {
+        let c = Collision {
+            flags: 0x80,
+            body_id: 0,
+            data_type: "bhkPhysicsSystem".into(),
+            data: vec![0, 0, 0, 0],
+            bsx: None,
+        };
+        let mut n = Nif::parse(&crate::fixtures::fo4_mesh()).unwrap();
+        let mut animated = n.clone();
+        animated.block_types.push("NiControllerManager".into());
+        animated
+            .block_type_index
+            .push(animated.block_types.len() as u16 - 1);
+        animated.blocks.push(Vec::new());
+        let before = animated.blocks.clone();
+        let e = give(&mut animated, &c).unwrap_err().to_string();
+        assert!(e.contains("animated"), "{e}");
+        assert_eq!(animated.blocks, before);
+
+        // No BSXFlags on the original: the collision bit is set anyway.
+        give(&mut n, &c).unwrap();
+        let back = Nif::parse(&n.to_bytes()).unwrap();
+        assert_eq!(take(&back).unwrap().unwrap().bsx, Some(0x2));
     }
 }

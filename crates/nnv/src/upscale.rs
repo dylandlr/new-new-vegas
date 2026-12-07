@@ -212,15 +212,28 @@ pub fn one(src: &DataSource, path: &str, out: &Path, opts: &Options) -> Row {
         let d = Dds::parse(&bytes)?;
         if from_mod {
             // Written by an earlier step (lightfix) or an earlier run.
-            let Ok(orig) = src.read(path).and_then(|b| Ok(Dds::parse(&b)?)) else {
-                // Nothing to compare with: upscaling again could double it.
-                row.method = "skipped".into();
-                row.notes.push(
-                    "only the mod folder has a readable copy, so it can't be told whether it \
-                     is already upscaled (move it out of the mod folder to upscale it)"
-                        .into(),
-                );
-                return Ok(());
+            // Nothing to compare with: upscaling again could double it.
+            let orig = match src.read(path) {
+                Err(_) => {
+                    row.method = "skipped".into();
+                    row.notes.push(
+                        "only the mod folder has this texture, so it can't be told whether it \
+                         is already upscaled (move it out of the mod folder to upscale it)"
+                            .into(),
+                    );
+                    return Ok(());
+                }
+                Ok(b) => match Dds::parse(&b) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        row.method = "skipped".into();
+                        row.notes.push(format!(
+                            "the original doesn't parse ({e}), so it can't be told whether the \
+                             mod folder's copy is already upscaled"
+                        ));
+                        return Ok(());
+                    }
+                },
             };
             if d.info.width > orig.info.width || d.info.height > orig.info.height {
                 row.method = "skipped".into();

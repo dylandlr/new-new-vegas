@@ -59,6 +59,17 @@ enum Cmd {
         /// Loose `.dds` file.
         file: PathBuf,
     },
+    /// Copy files out of a data folder (archives and loose) by list.
+    Extract {
+        /// Data folder (or a single archive).
+        #[arg(long)]
+        data: PathBuf,
+        /// Text file of paths, or a `matches.csv` (its `fo76` rows' meshes).
+        #[arg(long)]
+        list: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
     /// Classify every asset of a data folder and rank what needs work.
     Inventory(InventoryArgs),
     /// Measure Fallout 4 materials per class into a reference profile.
@@ -361,6 +372,35 @@ fn main() -> Result<()> {
                 "static_collections": p.collections.len(),
                 "first_models": p.objects.iter().take(10).map(|o| serde_json::json!({"type": o.record_type, "edid": o.editor_id, "model": o.model})).collect::<Vec<_>>(),
             }))
+        }
+        Cmd::Extract { data, list, out } => {
+            let src = open_source(&data, None, "data", false)?;
+            let wanted: Vec<String> = if list
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("csv"))
+            {
+                mesh_list(&list)?
+            } else {
+                read_lines(&list)?
+                    .iter()
+                    .map(|l| paths::normalize(l))
+                    .collect()
+            };
+            let (mut ok, mut missing) = (0, 0);
+            for p in &wanted {
+                match src.read(p) {
+                    Ok(b) => {
+                        write_out(&out, p, &b)?;
+                        ok += 1;
+                    }
+                    Err(_) => {
+                        eprintln!("not found: {p}");
+                        missing += 1;
+                    }
+                }
+            }
+            eprintln!("{ok} extracted, {missing} not found");
+            Ok(())
         }
         Cmd::Inventory(a) => inventory_cmd(a),
         Cmd::Profile(a) => profile_cmd(a),

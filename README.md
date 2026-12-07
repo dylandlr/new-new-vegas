@@ -27,6 +27,7 @@ This repository contains code only, never game files.
 | `nnv nif retarget` | Points converted meshes at the converted materials and textures. |
 | `nnv apply` | Writes the replacements you accepted in the review table into the override mod, at the Fallout 34 paths they replace. Skips skinned meshes unless asked. |
 | `nnv ba2`, `nnv bsa` | List, extract and (BA2 only) pack archives. |
+| `nnv extract` | Copy listed files out of a whole data folder, whichever archive they are in. |
 | `nnv nif info`, `nnv material info`, `nnv material from-json`, `nnv plugin`, `nnv dds` | Inspect single files; edit a material as JSON. |
 
 Run `nnv help` or `nnv <command> --help` for every option.
@@ -134,9 +135,10 @@ $work = "D:\nnv-work"
 .\nnv.exe convert76 --fo76 $fo76 --meshes "$work\match\matches.csv" `
   --profile "$work\fo4-profile.json" --out "$work\mod"
 
-# Convert the FO76 meshes the review picked to FO4 format with Mesh Converter
-# (its CLI, from its README):
-#   python batch_nif.py <fo76 meshes> "$work\fo76-fo4" --direction 76-to-4 --no-collision
+# Copy the FO76 meshes the review picked out of the FO76 archives, convert
+# them to FO4 format with Mesh Converter (its CLI, from its README):
+.\nnv.exe extract --data $fo76 --list "$work\match\matches.csv" --out "$work\fo76-picked"
+#   python batch_nif.py "$work\fo76-picked\meshes" "$work\fo76-fo4" --direction 76-to-4 --no-collision
 # then point them at the converted materials:
 .\nnv.exe nif retarget "$work\fo76-fo4\meshes" "$work\fo76-ready\meshes" --converted "$work\mod"
 

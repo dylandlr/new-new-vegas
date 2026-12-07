@@ -312,6 +312,31 @@ fn whole_pipeline_on_synthetic_data() {
         1
     );
 
+    // --- Extract by list from archives.
+    let lst = dir.join("list.txt");
+    std::fs::write(
+        &lst,
+        "materials/setdressing/metalpanel2.bgsm\ntextures/setdressing/metalpanel2_s.dds\n",
+    )
+    .unwrap();
+    nnv(&[
+        &"extract",
+        &"--data",
+        &fo4,
+        &"--list",
+        &lst,
+        &"--out",
+        &dir.join("ex"),
+    ]);
+    assert_eq!(
+        std::fs::read(dir.join("ex/materials/setdressing/metalpanel2.bgsm")).unwrap(),
+        std::fs::read(stage.join("materials/setdressing/metalpanel2.bgsm")).unwrap()
+    );
+    assert!(
+        dir.join("ex/textures/setdressing/metalpanel2_s.dds")
+            .is_file()
+    );
+
     // --- Apply the accepted FO4 replacement at the Fallout 34 path.
     let modd = dir.join("mod");
     let rep = dir.join("apply.csv");

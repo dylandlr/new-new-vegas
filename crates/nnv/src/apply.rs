@@ -97,6 +97,14 @@ fn write(out: &Path, canonical: &str, bytes: &[u8]) -> Result<()> {
     crate::vfs::write_atomic(out, canonical, bytes)
 }
 
+/// A collision error as a reason, without the "invalid data:" prefix.
+fn reason(e: &nnv_formats::Error) -> String {
+    match e {
+        nnv_formats::Error::Invalid(m) => m.clone(),
+        e => e.to_string(),
+    }
+}
+
 /// Whether the game will find `path` without the mod: in Fallout 4's or
 /// Fallout 34's data.
 fn in_game(src: &Sources, path: &str) -> bool {
@@ -234,7 +242,10 @@ fn apply_one(
             None => "no collision in the replacement".to_string(),
             Some(Ok(None)) => "no collision (the original has none either)".to_string(),
             Some(Err(e)) => {
-                format!("no collision in the replacement; the original's can't be reused: {e}")
+                format!(
+                    "no collision in the replacement; the original's can't be reused: {}",
+                    reason(&e)
+                )
             }
             // Bounds through the node transforms: shapes under a moved
             // node must be compared where they are drawn.
@@ -258,7 +269,8 @@ fn apply_one(
                                 .to_string()
                         }
                         Err(e) => format!(
-                            "no collision in the replacement; the original's can't be added: {e}"
+                            "no collision in the replacement; the original's can't be added: {}",
+                            reason(&e)
                         ),
                     }
                 }

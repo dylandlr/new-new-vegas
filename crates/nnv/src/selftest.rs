@@ -162,14 +162,15 @@ fn check_nifs(src: &DataSource, paths: &[&String]) -> NifChecks {
                         geo.note(match collision::take(&n) {
                             Ok(None) => "collision: none".to_string(),
                             Ok(Some(_)) => "collision: reusable".to_string(),
-                            Err(e) => {
-                                let e = e.to_string();
+                            // One note per reason, not per offset or count.
+                            Err(nnv_formats::Error::Invalid(e)) => {
                                 if e.ends_with("collision objects") {
                                     "collision: several objects".to_string()
                                 } else {
                                     format!("collision: {e}")
                                 }
                             }
+                            Err(_) => "collision: unreadable".to_string(),
                         });
                     }
                 }

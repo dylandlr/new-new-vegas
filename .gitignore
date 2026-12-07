@@ -1,0 +1,23 @@
+/target
+**/*.rs.bk
+
+# Never commit game assets or anything extracted from them.
+*.ba2
+*.bsa
+*.nif
+*.dds
+*.bgsm
+*.bgem
+*.esm
+*.esp
+*.esl
+*.hkx
+*.kf
+*.fuz
+*.xwm
+*.swf
+*.tga
+*.png
+/work/
+/out/
+/extracted/

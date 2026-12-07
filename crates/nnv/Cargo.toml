@@ -1,0 +1,20 @@
+[package]
+name = "nnv"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+csv = "1.4.0"
+nnv-formats = { version = "0.1.0", path = "../nnv-formats" }
+rayon = "1.12.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+walkdir = "2.5.1"
+
+[[bin]]
+name = "nnv"
+path = "src/main.rs"

@@ -142,6 +142,20 @@ fn check_nifs(src: &DataSource, paths: &[&String]) -> NifChecks {
                                 Err(e) => geo.bad(format!("{p} block {i}: {e:#}")),
                             }
                         }
+                        // What nnv tangents would do with Bethesda's own
+                        // frames: on game meshes nearly all should be "ok",
+                        // which checks the tangent convention it assumes.
+                        let mut copy = n.clone();
+                        for r in crate::tangents::mesh(&mut copy, &Default::default()) {
+                            geo.note(match r.result.as_str() {
+                                "ok" => "tangents ok".to_string(),
+                                "fixed" => "tangents would be rebuilt".to_string(),
+                                other => format!(
+                                    "tangents: {}",
+                                    other.split(" (").next().unwrap_or(other)
+                                ),
+                            });
+                        }
                     }
                 }
                 Err(e) => parse.bad(format!("{p} [{}]: {e:#}", where_from(src, p))),

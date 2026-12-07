@@ -13,6 +13,7 @@ mod profile;
 mod review;
 mod selftest;
 mod subdivide;
+mod tangents;
 #[cfg(test)]
 mod testutil;
 mod upscale;
@@ -94,6 +95,10 @@ enum Cmd {
     /// Add polygons to meshes that got no replacement: curved subdivision of
     /// smooth Fallout 4 static shapes. Writes to the override mod.
     Subdivide(SubdivideArgs),
+    /// Rebuild missing, zero, swapped or flipped tangent frames (the cause
+    /// of wrong normal-map lighting on converted meshes). Writes to the
+    /// override mod.
+    Tangents(TangentsArgs),
     /// Merge a language model's answers to review.jsonl into matches.csv.
     Review(ReviewArgs),
 }
@@ -112,6 +117,35 @@ struct ReviewArgs {
     /// Output table (default: matches-reviewed.csv next to matches.csv).
     #[arg(long)]
     out: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct TangentsArgs {
+    /// Data folder holding the meshes (Fallout 34 output).
+    #[arg(long)]
+    data: PathBuf,
+    /// Meshes to check: a text list, or any CSV with a `path` column
+    /// (inventory.csv works). Default: every mesh in --data except
+    /// precombined ones.
+    #[arg(long)]
+    list: Option<PathBuf>,
+    /// The override mod folder. A mesh an earlier step wrote there is
+    /// checked in place of Fallout 34's.
+    #[arg(long)]
+    out: PathBuf,
+    /// A vertex is off when its tangent or bitangent is more than this many
+    /// degrees from the direction its UVs give.
+    #[arg(long, default_value_t = 45.0)]
+    max_angle: f32,
+    /// Rebuild a shape when more than this share of its vertices are off.
+    #[arg(long, default_value_t = 0.05)]
+    max_share: f32,
+    /// Also add tangent data to shapes that have UVs and normals but none.
+    #[arg(long)]
+    add_missing: bool,
+    /// Report file.
+    #[arg(long, default_value = "tangents-report.csv")]
+    report: PathBuf,
 }
 
 #[derive(Args)]
@@ -504,6 +538,7 @@ fn main() -> Result<()> {
         Cmd::Apply(a) => apply_cmd(a),
         Cmd::Upscale(a) => upscale_cmd(a),
         Cmd::Subdivide(a) => subdivide_cmd(a),
+        Cmd::Tangents(a) => tangents_cmd(a),
         Cmd::Review(a) => {
             let dir = a.matches.parent().unwrap_or(Path::new("."));
             let jsonl = a.jsonl.unwrap_or_else(|| dir.join("matches.jsonl"));
@@ -1448,6 +1483,111 @@ fn subdivide_list(p: &Path) -> Result<Vec<String>> {
             .map(|l| paths::under_root(l, "meshes"))
             .collect())
     }
+}
+
+fn tangents_cmd(a: TangentsArgs) -> Result<()> {
+    use rayon::prelude::*;
+    let src = open_source(&a.data, None, "fo34", true)?;
+    let list: Vec<String> = match &a.list {
+        None => src
+            .files
+            .keys()
+            .filter(|k| k.ends_with(".nif") && !k.starts_with("meshes/precombined/"))
+            .cloned()
+            .collect(),
+        Some(p) if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv")) => {
+            let mut r = csv::Reader::from_path(p)?;
+            let h = r.headers()?.clone();
+            let Some(pc) = h.iter().position(|x| x == "path") else {
+                bail!("{} lacks a path column", p.display());
+            };
+            let mut out = BTreeSet::new();
+            for rec in r.records() {
+                let v = paths::normalize(rec?.get(pc).unwrap_or(""));
+                if v.ends_with(".nif") {
+                    out.insert(v);
+                }
+            }
+            out.into_iter().collect()
+        }
+        Some(p) => read_lines(p)?
+            .iter()
+            .map(|l| paths::under_root(l, "meshes"))
+            .collect(),
+    };
+    let opts = tangents::Options {
+        max_angle: a.max_angle,
+        max_share: a.max_share,
+        add_missing: a.add_missing,
+    };
+    eprintln!("{} meshes to check", list.len());
+    let results: Vec<(String, Result<Vec<tangents::ShapeReport>>)> = list
+        .par_iter()
+        .map(|p| {
+            let r = (|| -> Result<Vec<tangents::ShapeReport>> {
+                let (bytes, _) = vfs::read_mod_first(&a.out, &src, p)?;
+                let mut nif = nif::Nif::parse(&bytes)?;
+                if nif.bs_version() != 130 {
+                    bail!("not a Fallout 4 mesh (stream {})", nif.bs_version());
+                }
+                let rep = tangents::mesh(&mut nif, &opts);
+                if rep.iter().any(|r| r.changed) {
+                    write_out(&a.out, p, &nif.to_bytes())?;
+                }
+                Ok(rep)
+            })();
+            (p.clone(), r)
+        })
+        .collect();
+    let mut w = csv::Writer::from_path(&a.report)?;
+    w.write_record([
+        "path",
+        "block",
+        "kind",
+        "vertices",
+        "measured",
+        "off",
+        "degenerate",
+        "result",
+    ])?;
+    let (mut meshes, mut fixed, mut added, mut unreadable) = (0, 0, 0, 0);
+    for (p, r) in &results {
+        match r {
+            Err(e) => {
+                unreadable += 1;
+                w.write_record([p.as_str(), "", "", "", "", "", "", &format!("{e:#}")])?;
+            }
+            Ok(rep) => {
+                if rep.iter().any(|r| r.changed) {
+                    meshes += 1;
+                }
+                for s in rep {
+                    match (s.changed, s.result.as_str()) {
+                        (true, "fixed") => fixed += 1,
+                        (true, "added") => added += 1,
+                        _ => {}
+                    }
+                    w.write_record([
+                        p.as_str(),
+                        &s.block.to_string(),
+                        &s.kind,
+                        &s.vertices.to_string(),
+                        &s.measured.to_string(),
+                        &s.off.to_string(),
+                        &s.degenerate.to_string(),
+                        &s.result,
+                    ])?;
+                }
+            }
+        }
+    }
+    w.flush()?;
+    eprintln!(
+        "{meshes} meshes written ({fixed} shapes rebuilt, {added} given tangents); \
+         {unreadable} files not checked; report in {}",
+        a.report.display()
+    );
+    Ok(())
 }
 
 fn subdivide_cmd(a: SubdivideArgs) -> Result<()> {

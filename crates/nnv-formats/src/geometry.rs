@@ -249,6 +249,47 @@ pub fn scale_segments(tail: &[u8], triangles: usize, factor: u32) -> Result<Vec<
     Ok(w.into_inner())
 }
 
+/// The vertex description for attribute set `a`: the vertex size in the low
+/// nibble, then the offset of each attribute group in 4-byte units (nibble 2
+/// UV, 4 normal, 5 tangent, 6 colour, 7 skinning, 9 eye; nif.xml
+/// `BSVertexDesc`), laid out in the order the vertex data uses, and the
+/// attributes from bit 44. Matches the descriptions of the 6 real FO4 shapes
+/// checked; the eye-data offset has no real sample.
+pub fn layout_desc(a: u16) -> Result<u64> {
+    let size = vertex_size(a)?;
+    let mut d = ((a as u64) << 44) | (size / 4) as u64;
+    let mut at: u64 = if a & attr::VERTEX == 0 {
+        0
+    } else if a & attr::FULL_PRECISION != 0 {
+        16
+    } else {
+        8
+    };
+    let mut put = |d: &mut u64, nibble: u32, len: u64| {
+        *d |= (at / 4) << (4 * nibble);
+        at += len;
+    };
+    if a & attr::UV != 0 {
+        put(&mut d, 2, 4);
+    }
+    if a & attr::NORMAL != 0 {
+        put(&mut d, 4, 4);
+        if a & attr::TANGENT != 0 {
+            put(&mut d, 5, 4);
+        }
+    }
+    if a & attr::COLORS != 0 {
+        put(&mut d, 6, 4);
+    }
+    if a & attr::SKINNED != 0 {
+        put(&mut d, 7, 12);
+    }
+    if a & attr::EYE != 0 {
+        put(&mut d, 9, 4);
+    }
+    Ok(d)
+}
+
 /// Attribute flags of a vertex description.
 pub fn attributes(desc: u64) -> u16 {
     ((desc >> 44) & 0xFFF) as u16
@@ -574,6 +615,21 @@ mod tests {
         assert!(vertex_size(VERTEX | LAND).is_err());
     }
 
+    #[test]
+    fn layout_matches_the_written_offsets() {
+        use attr::*;
+        // Half positions (8 bytes), UV at 8, normal at 12, tangent at 16.
+        assert_eq!(
+            layout_desc(VERTEX | UV | NORMAL | TANGENT).unwrap(),
+            0x0001_b000_0043_0205
+        );
+        // Without tangents, colours move up to 16.
+        assert_eq!(
+            layout_desc(VERTEX | UV | NORMAL | COLORS).unwrap(),
+            0x0002_b000_0403_0205
+        );
+    }
+
     /// A one-quad BSTriShape with the given attributes.
     pub(crate) fn quad_mesh(a: u16) -> Vec<u8> {
         let stride = vertex_size(a).unwrap();
@@ -716,6 +772,12 @@ mod tests {
                     s.to_block().unwrap(),
                     nif.blocks[i],
                     "{} block {i}",
+                    p.display()
+                );
+                assert_eq!(
+                    layout_desc(s.attributes()).unwrap(),
+                    s.desc,
+                    "{} block {i}: vertex description layout",
                     p.display()
                 );
                 if nif.block_type(i) == "BSSubIndexTriShape" && !s.triangles.is_empty() {

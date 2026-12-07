@@ -415,6 +415,51 @@ fn whole_pipeline_on_synthetic_data() {
         48 * 4
     );
 
+    // --- Tangent repair, on the same mod folder: it starts from the
+    // subdivided copy (the fixture stores zero bitangents) and keeps it.
+    let tan_report = dir.join("tangents.csv");
+    nnv(&[
+        &"tangents",
+        &"--data",
+        &fo34b,
+        &"--out",
+        &sub,
+        &"--report",
+        &tan_report,
+    ]);
+    let report = std::fs::read_to_string(&tan_report).unwrap();
+    assert!(report.contains(",fixed"), "{report}");
+    assert!(report.contains("not a Fallout 4 mesh"), "{report}");
+    let bytes = std::fs::read(sub.join("meshes/fallout34/clutter/barrel02.nif")).unwrap();
+    let n = nnv_formats::nif::Nif::parse(&bytes).unwrap();
+    let s = nnv_formats::geometry::parse(&n, 1).unwrap();
+    assert_eq!(s.triangles.len(), 48 * 4);
+    for v in &s.vertices {
+        let b = [s.bitangent_x(v), v.bitangent_y, v.bitangent_z];
+        assert!(
+            b.iter().map(|c| c * c).sum::<f32>() > 0.5,
+            "bitangent {b:?}"
+        );
+    }
+    nnv(&[
+        &"tangents",
+        &"--data",
+        &fo34b,
+        &"--out",
+        &sub,
+        &"--report",
+        &tan_report,
+    ]);
+    let report = std::fs::read_to_string(&tan_report).unwrap();
+    assert!(
+        report.contains(",ok") && !report.contains(",fixed"),
+        "{report}"
+    );
+    assert_eq!(
+        std::fs::read(sub.join("meshes/fallout34/clutter/barrel02.nif")).unwrap(),
+        bytes
+    );
+
     // --- Match it against FO4.
     let m = dir.join("match");
     nnv(&[&"match", &"--data", &fo34, &"--fo4", &fo4, &"--out", &m]);

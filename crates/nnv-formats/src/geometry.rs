@@ -126,6 +126,17 @@ impl TriShape {
         }
     }
 
+    /// Block bytes after the triangles: LOD sizes for `BSMeshLODTriShape`,
+    /// segment data for `BSSubIndexTriShape`, empty for `BSTriShape`.
+    pub fn tail(&self) -> &[u8] {
+        &self.tail
+    }
+
+    /// Replace the bytes after the triangles (see [`scale_segments`]).
+    pub fn set_tail(&mut self, tail: Vec<u8>) {
+        self.tail = tail;
+    }
+
     /// The block's bytes with the current geometry.
     pub fn to_block(&self) -> Result<Vec<u8>> {
         let n_vert = u16::try_from(self.vertices.len())
@@ -161,6 +172,81 @@ impl TriShape {
         w.bytes(&self.tail);
         Ok(w.into_inner())
     }
+}
+
+/// Segment data of a `BSSubIndexTriShape` (stream 130, data size > 0) with
+/// every triangle range multiplied by `factor`, for a shape whose triangles
+/// were each replaced by `factor` consecutive ones. Layout from nif.xml:
+/// u32 primitive count, u32 segment count, u32 total segments, the segments
+/// (start index, primitive count, parent, sub-segment count, then 16-byte
+/// sub-segments with start index and primitive count first), and, when
+/// there are fewer segments than the total, shared data that holds no
+/// triangle ranges (its "segment starts" are segment numbers on the real
+/// FO4 meshes checked) and is kept as is. The whole tail must parse, and
+/// the ranges must add up to `triangles`, or nothing is changed.
+pub fn scale_segments(tail: &[u8], triangles: usize, factor: u32) -> Result<Vec<u8>> {
+    let mut r = Reader::new(tail);
+    let mut w = Writer::new();
+    let scale = |v: u32| {
+        v.checked_mul(factor)
+            .ok_or_else(|| Error::invalid("segment range overflow"))
+    };
+    let prims = r.u32()?;
+    if prims as usize != triangles {
+        return Err(Error::invalid(format!(
+            "segment data counts {prims} triangles, the shape has {triangles}"
+        )));
+    }
+    let n = r.u32()?;
+    let total = r.u32()?;
+    w.u32(scale(prims)?).u32(n).u32(total);
+    let mut sum = 0u64;
+    for _ in 0..n {
+        let (start, count, parent, subs) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+        sum += count as u64;
+        w.u32(scale(start)?)
+            .u32(scale(count)?)
+            .u32(parent)
+            .u32(subs);
+        let mut sub_sum = 0u64;
+        for _ in 0..subs {
+            let (s0, c0, p0, u0) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+            sub_sum += c0 as u64;
+            w.u32(scale(s0)?).u32(scale(c0)?).u32(p0).u32(u0);
+        }
+        if subs > 0 && sub_sum != count as u64 {
+            return Err(Error::invalid(
+                "sub-segments do not add up to their segment",
+            ));
+        }
+    }
+    if sum != prims as u64 {
+        return Err(Error::invalid(format!(
+            "segments hold {sum} triangles, not {prims}"
+        )));
+    }
+    if n < total {
+        // Shared data: checked for shape, copied unchanged.
+        let at = r.pos();
+        let sn = r.u32()?;
+        let st = r.u32()?;
+        r.skip(4 * sn as usize)?;
+        for _ in 0..st {
+            r.skip(8)?; // user index, bone id
+            let cuts = r.u32()? as usize;
+            r.skip(4 * cuts)?;
+        }
+        let len = r.u16()? as usize;
+        r.skip(len)?;
+        w.bytes(&tail[at..r.pos()]);
+    }
+    if r.remaining() != 0 {
+        return Err(Error::invalid(format!(
+            "{} unexpected bytes after the segment data",
+            r.remaining()
+        )));
+    }
+    Ok(w.into_inner())
 }
 
 /// Attribute flags of a vertex description.
@@ -582,6 +668,34 @@ mod tests {
     }
 
     #[test]
+    fn segment_ranges_scale_and_bad_data_is_refused() {
+        let mut w = Writer::new();
+        w.u32(10).u32(2).u32(3);
+        w.u32(0).u32(4).u32(u32::MAX).u32(0); // segment 0: 4 triangles
+        w.u32(12).u32(6).u32(u32::MAX).u32(1); // segment 1: 6 triangles
+        w.u32(12).u32(6).u32(1).u32(0); // its sub-segment
+        w.u32(2).u32(3).u32(0).u32(1); // shared: 2 of 3, starts 0, 1
+        w.u32(0).u32(u32::MAX).u32(0);
+        w.u32(1).u32(u32::MAX).u32(1).f32(0.5); // one cut offset
+        w.u32(32).u32(0x1234).u32(0);
+        w.u16(5).bytes(b"a.ssf");
+        let tail = w.into_inner();
+        assert_eq!(scale_segments(&tail, 10, 1).unwrap(), tail);
+        let s4 = scale_segments(&tail, 10, 4).unwrap();
+        let words: Vec<u32> = s4[..60]
+            .chunks(4)
+            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(&words[..3], &[40, 2, 3]);
+        assert_eq!(&words[3..7], &[0, 16, u32::MAX, 0]);
+        assert_eq!(&words[7..11], &[48, 24, u32::MAX, 1]);
+        assert_eq!(&words[11..15], &[48, 24, 1, 0]);
+        assert_eq!(&s4[60..], &tail[60..], "shared data unchanged");
+        assert!(scale_segments(&tail, 11, 4).is_err());
+        assert!(scale_segments(&tail[..tail.len() - 1], 10, 4).is_err());
+    }
+
+    #[test]
     fn real_fo4_shapes_round_trip_if_present() {
         let Some(dir) = std::env::var_os("NNV_REAL_SAMPLES") else {
             return;
@@ -604,6 +718,11 @@ mod tests {
                     "{} block {i}",
                     p.display()
                 );
+                if nif.block_type(i) == "BSSubIndexTriShape" && !s.triangles.is_empty() {
+                    let t = scale_segments(s.tail(), s.triangles.len(), 1)
+                        .unwrap_or_else(|e| panic!("{} block {i}: {e}", p.display()));
+                    assert_eq!(t, s.tail());
+                }
                 for v in &s.vertices {
                     let n = v.normal;
                     let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();

@@ -38,11 +38,14 @@ pub struct Options {
     /// Leave shapes with more triangles than this alone.
     pub max_triangles: usize,
     /// Skip a shape when no edge moves by more than this fraction of its
-    /// bounding radius: it is flat or faceted and would only get heavier.
+    /// size (half its bounding-box diagonal): it is flat or faceted and
+    /// would only get heavier.
     pub min_bulge: f32,
     /// Keep an edge straight when its end normals differ by more than this
     /// many degrees.
     pub max_angle: f32,
+    /// Also subdivide skinned shapes (armour, bodies, creatures).
+    pub include_skinned: bool,
 }
 
 impl Default for Options {
@@ -52,6 +55,7 @@ impl Default for Options {
             max_triangles: 20_000,
             min_bulge: 0.002,
             max_angle: 40.0,
+            include_skinned: false,
         }
     }
 }
@@ -73,8 +77,8 @@ pub struct ShapeReport {
     pub straight_edges: usize,
     /// Smooth edges kept straight for their wide normal angle, first level.
     pub wide_edges: usize,
-    /// Largest distance a new vertex moved off the straight midpoint, in
-    /// fractions of the bounding radius.
+    /// Largest distance a new vertex moved off the straight midpoint, as a
+    /// fraction of the shape's size (half its bounding-box diagonal).
     pub max_bulge: f32,
     /// Why the shape was left alone, if it was.
     pub skipped: Option<String>,
@@ -122,14 +126,20 @@ fn shape_levels(
     opts: &Options,
     rep: &mut ShapeReport,
 ) -> Result<Option<TriShape>, String> {
-    if kind != "BSTriShape" {
-        // LOD shapes list triangle ranges per LOD level, sub-index shapes
-        // list segments; both would need rewriting too.
+    if kind != "BSTriShape" && kind != "BSSubIndexTriShape" {
+        // LOD shapes list triangle counts per LOD level whose meaning is
+        // undocumented.
         return Err(format!("{kind} not supported"));
     }
     let a = shape.attributes();
-    if a & attr::SKINNED != 0 {
-        return Err("skinned".into());
+    if a & attr::SKINNED != 0 && !opts.include_skinned {
+        return Err("skinned (see --include-skinned)".into());
+    }
+    let segmented = kind == "BSSubIndexTriShape";
+    if segmented {
+        // Check the segment data before doing any work.
+        geometry::scale_segments(shape.tail(), shape.triangles.len(), 1)
+            .map_err(|e| format!("segment data: {e}"))?;
     }
     if a & attr::NORMAL == 0 {
         return Err("no normals".into());
@@ -145,6 +155,7 @@ fn shape_levels(
         ));
     }
     let mut cur = shape.clone();
+    let mut done = 0u32;
     let mut forced = HashSet::new();
     let angle = opts.max_angle.clamp(0.0, 180.0).to_radians();
     let limits = (angle.cos(), (angle / 2.0).cos());
@@ -155,7 +166,9 @@ fn shape_levels(
             rep.curved_edges = stats.curved;
             rep.straight_edges = stats.straight;
             rep.wide_edges = stats.wide;
-            let r = shape.radius.max(f32::EPSILON);
+            // Measured against the vertex extent, not the stored bounding
+            // sphere: skinned shapes store radius 0.
+            let r = extent(shape).max(f32::EPSILON);
             rep.max_bulge = stats.max_bulge / r;
             if rep.max_bulge < opts.min_bulge {
                 return Err("flat: no smooth curved edges to round".into());
@@ -171,8 +184,28 @@ fn shape_levels(
             break;
         }
         cur = next;
+        done += 1;
+    }
+    if segmented {
+        // Each triangle became 4^levels consecutive ones, in order.
+        let tail = geometry::scale_segments(shape.tail(), shape.triangles.len(), 4u32.pow(done))
+            .map_err(|e| format!("segment data: {e}"))?;
+        cur.set_tail(tail);
     }
     Ok(Some(cur))
+}
+
+/// Half the diagonal of the vertex bounding box.
+fn extent(shape: &TriShape) -> f32 {
+    let mut lo = [f32::MAX; 3];
+    let mut hi = [f32::MIN; 3];
+    for v in &shape.vertices {
+        for k in 0..3 {
+            lo[k] = lo[k].min(v.position[k]);
+            hi[k] = hi[k].max(v.position[k]);
+        }
+    }
+    len(sub(hi, lo)) / 2.0
 }
 
 /// Edge counts of one level.
@@ -390,12 +423,15 @@ fn one_level(
                 .push(tri.map(|x| x.min(u16::MAX as usize) as u16));
         }
     }
-    let mut r2 = out.radius * out.radius;
-    for v in &out.vertices {
-        let d = sub(v.position, out.center);
-        r2 = r2.max(dot(d, d));
+    // Skinned shapes store no bounding sphere (radius 0); keep it that way.
+    if out.radius > 0.0 {
+        let mut r2 = out.radius * out.radius;
+        for v in &out.vertices {
+            let d = sub(v.position, out.center);
+            r2 = r2.max(dot(d, d));
+        }
+        out.radius = r2.sqrt();
     }
-    out.radius = r2.sqrt();
     (out, stats, next_forced)
 }
 
@@ -449,6 +485,9 @@ fn midpoint(s: &TriShape, a: &Vertex, b: &Vertex, curve: Option<Curve>, tangents
         v.color[k] = (a.color[k] as u16 + b.color[k] as u16).div_ceil(2) as u8;
     }
     v.eye = (a.eye + b.eye) * 0.5;
+    if s.is_skinned() {
+        (v.bone_weights, v.bone_indices) = blend_weights(a, b);
+    }
     if tangents {
         let t = orthonormal(scale(add(a.tangent, b.tangent), 0.5), normal, a.tangent);
         v.tangent = t;
@@ -463,6 +502,33 @@ fn midpoint(s: &TriShape, a: &Vertex, b: &Vertex, curve: Option<Curve>, tangents
         v.bitangent_y = (a.bitangent_y + b.bitangent_y) * 0.5;
     }
     v
+}
+
+/// Bone weights halfway between two vertices: the average per bone, the
+/// four heaviest kept, summing to 1.
+fn blend_weights(a: &Vertex, b: &Vertex) -> ([f32; 4], [u8; 4]) {
+    let mut acc: Vec<(u8, f32)> = Vec::with_capacity(8);
+    for v in [a, b] {
+        for k in 0..4 {
+            let w = v.bone_weights[k];
+            if w > 0.0 {
+                let i = v.bone_indices[k];
+                match acc.iter_mut().find(|(j, _)| *j == i) {
+                    Some(e) => e.1 += w * 0.5,
+                    None => acc.push((i, w * 0.5)),
+                }
+            }
+        }
+    }
+    acc.sort_by(|x, y| y.1.total_cmp(&x.1).then(x.0.cmp(&y.0)));
+    acc.truncate(4);
+    let sum: f32 = acc.iter().map(|x| x.1).sum();
+    let (mut w, mut idx) = ([0.0f32; 4], [0u8; 4]);
+    for (k, (i, x)) in acc.iter().enumerate() {
+        idx[k] = *i;
+        w[k] = if sum > 0.0 { x / sum } else { 0.0 };
+    }
+    (w, idx)
 }
 
 /// `v` made perpendicular to `n` and unit length; `fallback` if degenerate.
@@ -646,6 +712,38 @@ mod tests {
     }
 
     #[test]
+    fn shapes_without_a_bounding_sphere_are_measured_by_their_size() {
+        // Skinned FO4 shapes store a bounding radius of 0. The flat check
+        // must still work, and the radius must stay 0.
+        let zero_radius = || {
+            let mut nif = Nif::parse(&octahedron(true)).unwrap();
+            let (_, s) = geometry::shapes(&nif).into_iter().next().unwrap();
+            let mut s = s.unwrap();
+            s.radius = 0.0;
+            geometry::store(&mut nif, &s).unwrap();
+            nif
+        };
+        // The midpoints move about 0.29 on a shape 1.73 across (0.17).
+        let mut nif = zero_radius();
+        let strict = Options {
+            min_bulge: 0.5,
+            ..any_angle(1)
+        };
+        let rep = mesh(&mut nif, &strict);
+        assert!(
+            rep[0].max_bulge > 0.1 && rep[0].max_bulge < 0.25,
+            "{:?}",
+            rep[0]
+        );
+        assert!(rep[0].skipped.as_deref().unwrap_or("").starts_with("flat"));
+        let mut nif = zero_radius();
+        let rep = mesh(&mut nif, &any_angle(1));
+        assert!(rep[0].skipped.is_none(), "{:?}", rep[0]);
+        let s = geometry::parse(&nif, rep[0].block).unwrap();
+        assert_eq!(s.radius, 0.0);
+    }
+
+    #[test]
     fn faceted_shapes_are_left_alone() {
         let mut nif = Nif::parse(&octahedron(false)).unwrap();
         let before = nif.to_bytes();
@@ -684,6 +782,64 @@ mod tests {
         let mut nif = Nif::parse(&octahedron(true)).unwrap();
         let rep = mesh(&mut nif, &Options::default());
         assert!(rep[0].skipped.is_some());
+    }
+
+    #[test]
+    fn bone_weights_blend_and_keep_the_four_heaviest() {
+        let a = Vertex {
+            bone_weights: [0.5, 0.3, 0.2, 0.0],
+            bone_indices: [1, 2, 3, 0],
+            ..Vertex::default()
+        };
+        let b = Vertex {
+            bone_weights: [0.6, 0.25, 0.1, 0.05],
+            bone_indices: [1, 4, 5, 6],
+            ..Vertex::default()
+        };
+        let (w, i) = blend_weights(&a, &b);
+        // Bone 1: 0.55, bone 2: 0.15, bone 4: 0.125, bone 3: 0.1 (5 and 6 drop).
+        assert_eq!(i, [1, 2, 4, 3]);
+        let sum: f32 = w.iter().sum();
+        assert!((sum - 1.0).abs() < 1e-6);
+        assert!((w[0] - 0.55 / 0.925).abs() < 1e-6);
+    }
+
+    #[test]
+    fn real_skinned_segmented_shapes_subdivide_if_present() {
+        let Some(dir) = std::env::var_os("NNV_REAL_SAMPLES") else {
+            return;
+        };
+        let opts = Options {
+            include_skinned: true,
+            min_bulge: 0.0,
+            ..Options::default()
+        };
+        let mut done = 0;
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if !p.extension().is_some_and(|x| x.eq_ignore_ascii_case("nif")) {
+                continue;
+            }
+            let mut nif = Nif::parse(&std::fs::read(&p).unwrap()).unwrap();
+            if nif.bs_version() != 130 {
+                continue;
+            }
+            for r in mesh(&mut nif, &opts) {
+                if r.kind == "BSSubIndexTriShape" && r.skipped.is_none() {
+                    let back = Nif::parse(&nif.to_bytes()).unwrap();
+                    let s = geometry::parse(&back, r.block).unwrap();
+                    assert_eq!(s.triangles.len(), r.before.1 * 4);
+                    geometry::scale_segments(s.tail(), s.triangles.len(), 1)
+                        .expect("segment ranges add up after subdividing");
+                    for v in &s.vertices {
+                        let sum: f32 = v.bone_weights.iter().sum();
+                        assert!((sum - 1.0).abs() < 0.01, "weights sum to {sum}");
+                    }
+                    done += 1;
+                }
+            }
+        }
+        assert!(done > 0, "no segmented shape subdivided");
     }
 
     #[test]

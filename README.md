@@ -52,6 +52,7 @@ Verified:
 - Real FO4 `.bgsm`/`.bgem` files (7) and FO4 and FNV meshes (7) from public
   NIF test sets parse and write back byte for byte, and so does the vertex
   and triangle data of all 6 shapes in the 4 FO4 meshes (3 of them skinned).
+  The segment data of the 3 segmented shapes reads in full and adds up.
 
 Not verified yet (needs your game files; `nnv selftest` checks most of it):
 - Anything from Fallout 76: meshes, materials, archives.
@@ -67,7 +68,10 @@ Not verified yet (needs your game files; `nnv selftest` checks most of it):
 - How subdivided meshes look in game. On two real FO4 meshes the output
   parses, writes back, and looks right in an offline render (a rounder
   alarm-clock top and cigarette-machine drum, panels and screen outline
-  unchanged), but nobody has looked at it under the game's lighting.
+  unchanged), but nobody has looked at it under the game's lighting. The
+  same holds for skinned, segmented meshes (`--include-skinned`): two real
+  FO4 helmets come out rounder in an offline render, with segment ranges
+  and bone weights that check out, but nobody has worn one in game.
 - Match quality on real names. Matching is by file and editor-ID names, so it
   finds `MetalBarrel01` for `NVMetalBarrel01` but cannot know that two
   differently named objects look alike.
@@ -90,8 +94,9 @@ Not done:
 - AI upscaling quality. `nnv upscale` only runs the program you give it; the
   default arguments are Real-ESRGAN ncnn-vulkan's (`-i -o -n -s`), so check
   them against your upscaler's `--help`. Without one it uses bicubic.
-- Polygon increase for skinned meshes (armour, bodies, creatures), LOD
-  shapes and segmented shapes: `nnv subdivide` reports and skips them.
+- Polygon increase for LOD shapes (`BSMeshLODTriShape`): the meaning of
+  their per-level triangle counts is undocumented, so `nnv subdivide`
+  reports and skips them.
 - Collision, animations, LOD.
 
 ## Get `nnv.exe`
@@ -191,7 +196,8 @@ Textures and meshes that got no replacement are improved last:
 .\nnv.exe upscale --data $fo34 --list "$work\inventory\inventory.csv" --out "$work\mod" `
   --ai-exe "D:\tools\realesrgan\realesrgan-ncnn-vulkan.exe" --report "$work\upscale-report.csv"
 
-# More polygons for the meshes the review left at "upscale":
+# More polygons for the meshes the review left at "upscale". Add
+# --include-skinned to do armour, clothing and creatures too.
 .\nnv.exe subdivide --data $fo34 --list "$work\match\matches-reviewed.csv" --out "$work\mod" `
   --report "$work\subdivide-report.csv"
 ```
@@ -203,9 +209,20 @@ rim they follow the rim. Flat faces stay flat, and a shape where nothing
 would move is left alone rather than made heavier. Edges that would turn by
 more than `--max-angle` (40 degrees) stay straight, because those are
 usually box corners with smoothed shading, and curving them puffs panels
-into pillows. Only plain static shapes (`BSTriShape`) are changed;
-collision stays as it was. The report lists every shape, what moved, and
-why a shape was skipped.
+into pillows. Collision stays as it was. The report lists every shape, what
+moved, and why a shape was skipped.
+
+Skinned meshes (armour, clothing, bodies, creatures) are left alone unless
+you pass `--include-skinned`. With it, each new point gets the average of
+its edge's two end points' bone weights (the four heaviest bones kept,
+rescaled to add up to 1), so it moves with the same bones. That is an
+approximation: check bends such as elbows and knees in game. Open borders
+stay straight, so a subdivided piece still meets the body or armour next to
+it without a gap in the rest pose; whether a hairline gap shows when the
+joint bends is untested. Segmented shapes (`BSSubIndexTriShape`, the ones
+with dismemberment and armour-slot segments) keep their segments: each
+triangle becomes four in the same place in the list, so every segment's
+triangle range is scaled by 4 per level.
 
 Precombined meshes: Fallout 4 draws objects that are part of a cell's
 [precombined meshes](https://falloutck.uesp.net/wiki/Precombined_References)

@@ -138,6 +138,9 @@ struct SubdivideArgs {
     /// than this many degrees (stops boxes with smoothed corners puffing up).
     #[arg(long, default_value_t = 40.0)]
     max_angle: f32,
+    /// Also subdivide skinned meshes (armour, bodies, creatures).
+    #[arg(long)]
+    include_skinned: bool,
     /// Report file.
     #[arg(long, default_value = "subdivide-report.csv")]
     report: PathBuf,
@@ -1439,6 +1442,7 @@ fn subdivide_cmd(a: SubdivideArgs) -> Result<()> {
         max_triangles: a.max_triangles,
         min_bulge: a.min_bulge,
         max_angle: a.max_angle,
+        include_skinned: a.include_skinned,
     };
     eprintln!("{} meshes to check", list.len());
     let results: Vec<(String, Result<Vec<subdivide::ShapeReport>>)> = list

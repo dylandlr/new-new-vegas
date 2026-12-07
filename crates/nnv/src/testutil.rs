@@ -113,7 +113,8 @@ pub mod nnv_formats_test {
         field(&mut s, b"MODL", &m);
         out.extend(record(b"STAT", 0x800, &s.into_inner()));
         let mut xcri = Writer::new();
-        xcri.u32(1).u32(combined as u32).u32(0x1234);
+        // The reference count counts both members of each pair.
+        xcri.u32(1).u32(2 * combined as u32).u32(0x1234);
         for i in 0..combined {
             xcri.u32(0x900 + i as u32).u32(0x1234);
         }

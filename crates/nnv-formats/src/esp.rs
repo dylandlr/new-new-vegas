@@ -302,11 +302,14 @@ impl Plugin {
 
 /// Reference form ids of a cell's `XCRI` (Combined Reference Index), per
 /// xEdit's FO4 definitions: u32 mesh count, u32 reference count, the mesh
-/// ids, then (reference form id, combined mesh id) pairs.
+/// ids, then (reference form id, combined mesh id) pairs. The reference
+/// count counts both members of each pair (xEdit's
+/// `wbCELLCombinedRefsCounter` halves it); read as a pair count, every
+/// cell of the real Fallout4.esm ran past its field.
 fn combined_refs(d: &[u8]) -> Result<HashSet<u32>> {
     let mut r = Reader::new(d);
     let meshes = r.u32()? as usize;
-    let refs = r.u32()? as usize;
+    let refs = r.u32()? as usize / 2;
     r.skip(
         meshes
             .checked_mul(4)
@@ -601,7 +604,8 @@ pub(crate) mod tests {
         };
         // Cell 1 combines refs 0x901 and 0x902 into one mesh; 0x903 is loose.
         let mut xcri = Writer::new();
-        xcri.u32(1).u32(2).u32(0xABCD);
+        // Reference count 4: two pairs, each member counted.
+        xcri.u32(1).u32(4).u32(0xABCD);
         xcri.u32(0x901).u32(0xABCD).u32(0x902).u32(0xABCD);
         let mut cell = Writer::new();
         field(&mut cell, b"EDID", &zstr("NVCell"));

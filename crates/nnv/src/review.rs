@@ -229,7 +229,7 @@ pub fn merge(
         w.write_record(&f)?;
     }
     w.flush()?;
-    sum.unknown = answers.len() - seen;
+    sum.unknown = answers.len().saturating_sub(seen);
     Ok(sum)
 }
 

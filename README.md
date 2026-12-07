@@ -71,6 +71,11 @@ Not verified yet (needs your game files; `nnv selftest` checks most of it):
 - Match quality on real names. Matching is by file and editor-ID names, so it
   finds `MetalBarrel01` for `NVMetalBarrel01` but cannot know that two
   differently named objects look alike.
+  The language-model pass (`nnv review`) is meant to catch that; the merge
+  is tested, the quality of a model's answers is not.
+- Precombined meshes: the check has only run on synthetic plugins, and
+  whether Fallout 34 ships any is unknown (`nnv selftest` and
+  `nnv inventory` report it).
 
 Not done:
 - Mesh conversion from Fallout 76 (NIF stream 155) to Fallout 4 (130). Use

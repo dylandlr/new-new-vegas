@@ -10,6 +10,7 @@ mod inventory;
 mod lightfix;
 mod matcher;
 mod profile;
+mod review;
 mod selftest;
 mod subdivide;
 #[cfg(test)]
@@ -93,6 +94,24 @@ enum Cmd {
     /// Add polygons to meshes that got no replacement: curved subdivision of
     /// smooth Fallout 4 static shapes. Writes to the override mod.
     Subdivide(SubdivideArgs),
+    /// Merge a language model's answers to review.jsonl into matches.csv.
+    Review(ReviewArgs),
+}
+
+#[derive(Args)]
+struct ReviewArgs {
+    /// `matches.csv` from `nnv match` (hand edits are kept).
+    #[arg(long)]
+    matches: PathBuf,
+    /// One JSON object per line: {"asset": ..., "answer": <candidate path or "none">, "why": ...}.
+    #[arg(long)]
+    answers: PathBuf,
+    /// `matches.jsonl` with the candidates (default: next to matches.csv).
+    #[arg(long)]
+    jsonl: Option<PathBuf>,
+    /// Output table (default: matches-reviewed.csv next to matches.csv).
+    #[arg(long)]
+    out: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -482,6 +501,21 @@ fn main() -> Result<()> {
         Cmd::Apply(a) => apply_cmd(a),
         Cmd::Upscale(a) => upscale_cmd(a),
         Cmd::Subdivide(a) => subdivide_cmd(a),
+        Cmd::Review(a) => {
+            let dir = a.matches.parent().unwrap_or(Path::new("."));
+            let jsonl = a.jsonl.unwrap_or_else(|| dir.join("matches.jsonl"));
+            let out = a.out.unwrap_or_else(|| dir.join("matches-reviewed.csv"));
+            let s = review::merge(&a.matches, &jsonl, &a.answers, &out)?;
+            eprintln!(
+                "{} agreed, {} changed, {} rejected (not a candidate), {} for unknown assets; wrote {}",
+                s.agreed,
+                s.changed,
+                s.rejected,
+                s.unknown,
+                out.display()
+            );
+            Ok(())
+        }
     }
 }
 

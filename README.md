@@ -22,6 +22,7 @@ This repository contains code only, never game files.
 | `nnv inventory` | Classifies every file of a data folder (archives and loose files), counts how often each mesh is placed in the world, flags problems (FNV-era meshes, low-res textures, missing files, old material versions) and ranks what to work on. |
 | `nnv profile` | Measures Fallout 4's own materials per surface class (metal, wood, stone...): brightness, specular, gloss, environment maps. |
 | `nnv match` | Proposes a FO4, FO76 or fan-made replacement for every mesh, in the order above, and flags NCR, Legion, Strip and securitron assets with the fan-made mods to check. Writes a review table. |
+| `nnv review` | Merges a language model's answers to the review questions into the review table, refusing any answer that is not one of the asset's candidates. |
 | `nnv convert76` | Converts Fallout 76 materials and textures to Fallout 4 (BGSM v20-22 to v2; `_l` + `_r` to `_s`; metal diffuse darkened) and corrects their lighting against the profile. |
 | `nnv lightfix` | Checks FO4-format materials (Fallout 34 output, ported assets) against the profile and writes fixed copies. With `--meshes`, does the same for meshes whose shaders carry their own lighting values instead of a `.bgsm`, and patches those values in the mesh. |
 | `nnv nif retarget` | Points converted meshes at the converted materials and textures. |
@@ -139,24 +140,31 @@ $work = "D:\nnv-work"
   --fo76 $fo76 `
   --fanmade "68882=D:\mods\ncr-ranger" "52147=D:\mods\create-a-bot" `
   --out "$work\match"
-# Review match\matches.csv. review.jsonl has one question per asset for a
-# language-model pass.
+# review.jsonl has one question per asset. Give it to a language model and
+# ask for one JSON line per asset back:
+#   {"asset": "<asset>", "answer": "<one candidate path, or none>", "why": "<one sentence>"}
+# then merge the answers (anything that is not a listed candidate is refused):
+.\nnv.exe review --matches "$work\match\matches.csv" --answers "$work\match\answers.jsonl"
+# That writes match\matches-reviewed.csv with a "review" column (agreed,
+# changed, rejected). Look it over and edit what you disagree with; the
+# commands below read it. (No language-model pass? Copy matches.csv to
+# matches-reviewed.csv and edit that.)
 
 # Convert the FO76 materials used by the meshes the review picked.
-.\nnv.exe convert76 --fo76 $fo76 --meshes "$work\match\matches.csv" `
+.\nnv.exe convert76 --fo76 $fo76 --meshes "$work\match\matches-reviewed.csv" `
   --profile "$work\fo4-profile.json" --out "$work\mod"
 
 # Copy the FO76 meshes the review picked out of the FO76 archives, convert
 # them to FO4 format with Mesh Converter (its CLI, from its README):
-.\nnv.exe extract --data $fo76 --list "$work\match\matches.csv" --out "$work\fo76-picked"
+.\nnv.exe extract --data $fo76 --list "$work\match\matches-reviewed.csv" --out "$work\fo76-picked"
 #   python batch_nif.py "$work\fo76-picked\meshes" "$work\fo76-fo4" --direction 76-to-4 --no-collision
 # then point them at the converted materials:
 .\nnv.exe nif retarget "$work\fo76-fo4\meshes" "$work\fo76-ready\meshes" --converted "$work\mod"
 
-# Write the accepted replacements (fo4, fo76, fanmade rows of matches.csv)
+# Write the accepted replacements (fo4, fo76, fanmade rows of the table)
 # at the Fallout 34 paths. Edit decision/best_path in the CSV first to
 # overrule a proposal.
-.\nnv.exe apply --matches "$work\match\matches.csv" --fo34 $fo34 --fo4 $fo4 `
+.\nnv.exe apply --matches "$work\match\matches-reviewed.csv" --fo34 $fo34 --fo4 $fo4 `
   --fo76-meshes "$work\fo76-ready" `
   --fanmade "68882=D:\mods\ncr-ranger" "52147=D:\mods\create-a-bot" `
   --out "$work\mod" --report "$work\apply-report.csv"
@@ -179,7 +187,7 @@ Textures and meshes that got no replacement are improved last:
   --ai-exe "D:\tools\realesrgan\realesrgan-ncnn-vulkan.exe" --report "$work\upscale-report.csv"
 
 # More polygons for the meshes the review left at "upscale":
-.\nnv.exe subdivide --data $fo34 --list "$work\match\matches.csv" --out "$work\mod" `
+.\nnv.exe subdivide --data $fo34 --list "$work\match\matches-reviewed.csv" --out "$work\mod" `
   --report "$work\subdivide-report.csv"
 ```
 

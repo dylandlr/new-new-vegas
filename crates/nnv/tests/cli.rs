@@ -385,6 +385,27 @@ fn whole_pipeline_on_synthetic_data() {
         1
     );
 
+    // --- A language model's review answer overrules the proposal.
+    let answers = dir.join("answers.jsonl");
+    std::fs::write(
+        &answers,
+        r#"{"asset":"meshes/fallout34/clutter/metalbarrel01.nif","answer":"none","why":"test"}"#,
+    )
+    .unwrap();
+    nnv(&[
+        &"review",
+        &"--matches",
+        &m.join("matches.csv"),
+        &"--answers",
+        &answers,
+    ]);
+    let reviewed = std::fs::read_to_string(m.join("matches-reviewed.csv")).unwrap();
+    let row = reviewed.lines().nth(1).unwrap();
+    assert!(
+        row.contains(",upscale,") && row.ends_with(",changed"),
+        "{reviewed}"
+    );
+
     // --- Extract by list from archives.
     let lst = dir.join("list.txt");
     std::fs::write(

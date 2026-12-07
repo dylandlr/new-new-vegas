@@ -130,7 +130,7 @@ pub fn parse_fo4(nif: &Nif, block: usize) -> Result<Fo4LightingShader> {
     let specular_strength = r.f32()?;
     let _subsurface_rolloff = r.f32()?;
     let rim = r.f32()?;
-    if rim >= f32::MAX && rim < f32::INFINITY {
+    if (f32::MAX..f32::INFINITY).contains(&rim) {
         let _backlight = r.f32()?;
     }
     let _grayscale_scale = r.f32()?;

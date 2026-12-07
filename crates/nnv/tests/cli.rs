@@ -360,4 +360,17 @@ fn whole_pipeline_on_synthetic_data() {
             .join("textures/setdressing/metalpanel0_d.dds")
             .is_file()
     );
+
+    // --- Selftest over the synthetic FO4 folder.
+    let st = dir.join("selftest.md");
+    nnv(&[&"selftest", &"--fo4", &fo4, &"--out", &st]);
+    let r = std::fs::read_to_string(&st).unwrap();
+    for line in [
+        "**archives open**: PASS (2 ok",
+        "**NIF byte-exact round trip**: PASS",
+        "**material byte-exact round trip**: PASS (6 ok",
+        "**DDS header and size (18 sampled)**: PASS",
+    ] {
+        assert!(r.contains(line), "missing {line:?} in\n{r}");
+    }
 }

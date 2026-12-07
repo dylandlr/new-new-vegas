@@ -9,6 +9,7 @@ mod inventory;
 mod lightfix;
 mod matcher;
 mod profile;
+mod selftest;
 #[cfg(test)]
 mod testutil;
 mod vfs;
@@ -47,6 +48,11 @@ enum Cmd {
     /// `.bgsm` / `.bgem` materials.
     #[command(subcommand)]
     Material(MaterialCmd),
+    /// Print a plugin census (masters, record counts, models, placements) as JSON.
+    Plugin {
+        /// `.esm`, `.esp` or `.esl` file.
+        file: PathBuf,
+    },
     /// Print a DDS header as JSON.
     Dds {
         /// Loose `.dds` file.
@@ -62,6 +68,36 @@ enum Cmd {
     Convert76(Convert76Args),
     /// Check (and optionally fix) FO4-format materials against the profile.
     Lightfix(LightfixArgs),
+    /// Run every reader against your real game folders and write a report.
+    Selftest(SelftestArgs),
+}
+
+#[derive(Args)]
+struct SelftestArgs {
+    /// Fallout 4 Data folder.
+    #[arg(long)]
+    fo4: Option<PathBuf>,
+    /// Fallout 76 Data folder.
+    #[arg(long)]
+    fo76: Option<PathBuf>,
+    /// Fallout New Vegas Data folder.
+    #[arg(long)]
+    fnv: Option<PathBuf>,
+    /// Fallout 3 Data folder.
+    #[arg(long)]
+    fo3: Option<PathBuf>,
+    /// Fallout 34 output folder (or the FO4 Data folder it installed into).
+    #[arg(long)]
+    fo34: Option<PathBuf>,
+    /// Extra plugin file names to parse from the FO34 folder.
+    #[arg(long, num_args = 1..)]
+    fo34_plugins: Vec<String>,
+    /// Files sampled per type (meshes, materials, textures) per game.
+    #[arg(long, default_value_t = 300)]
+    per_type: usize,
+    /// Report file.
+    #[arg(long, default_value = "nnv-selftest.md")]
+    out: PathBuf,
 }
 
 #[derive(Subcommand)]
@@ -275,11 +311,26 @@ fn main() -> Result<()> {
             let b = std::fs::read(&file)?;
             print_json(&dds::parse_header(&b)?)
         }
+        Cmd::Plugin { file } => {
+            let p = load_plugins(std::slice::from_ref(&file))?.remove(0);
+            let placed: u64 = p.placements.values().map(|&v| v as u64).sum();
+            print_json(&serde_json::json!({
+                "name": p.name,
+                "master_flag": p.is_master(),
+                "masters": p.masters,
+                "record_counts": p.record_counts,
+                "records_with_models": p.objects.len(),
+                "placements": placed,
+                "static_collections": p.collections.len(),
+                "first_models": p.objects.iter().take(10).map(|o| serde_json::json!({"type": o.record_type, "edid": o.editor_id, "model": o.model})).collect::<Vec<_>>(),
+            }))
+        }
         Cmd::Inventory(a) => inventory_cmd(a),
         Cmd::Profile(a) => profile_cmd(a),
         Cmd::Match(a) => match_cmd(a),
         Cmd::Convert76(a) => convert76_cmd(a),
         Cmd::Lightfix(a) => lightfix_cmd(a),
+        Cmd::Selftest(a) => selftest_cmd(a),
     }
 }
 
@@ -905,5 +956,41 @@ fn lightfix_cmd(a: LightfixArgs) -> Result<()> {
         "{} materials checked, {fixes} with a proposed fix",
         results.len()
     );
+    Ok(())
+}
+
+fn selftest_cmd(a: SelftestArgs) -> Result<()> {
+    let mut report = format!(
+        "# nnv selftest\n\nnnv {} on {} ({}), {} files sampled per type.\n",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        a.per_type
+    );
+    let fo34_plugins: Vec<&str> = a.fo34_plugins.iter().map(String::as_str).collect();
+    let games: [(&str, &Option<PathBuf>); 5] = [
+        ("fo4", &a.fo4),
+        ("fo76", &a.fo76),
+        ("fnv", &a.fnv),
+        ("fo3", &a.fo3),
+        ("fo34", &a.fo34),
+    ];
+    if games.iter().all(|(_, p)| p.is_none()) {
+        bail!("give at least one of --fo4, --fo76, --fnv, --fo3, --fo34");
+    }
+    for (label, path) in games {
+        if let Some(p) = path {
+            eprintln!("checking {label} at {} ...", p.display());
+            let plugins = if label == "fo34" {
+                fo34_plugins.as_slice()
+            } else {
+                selftest::default_plugins(label)
+            };
+            selftest::run_one(label, p, a.per_type, plugins, &mut report);
+        }
+    }
+    std::fs::write(&a.out, &report)?;
+    println!("{report}");
+    eprintln!("report written to {}", a.out.display());
     Ok(())
 }

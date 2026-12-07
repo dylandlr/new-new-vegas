@@ -53,8 +53,10 @@ pub struct Placed {
 const GAP: f32 = 48.0;
 
 /// Build the plugin. Rows run along +Y; in each row the original stands
-/// left of the origin and the changed mesh right of it, both resting on
-/// z = 0.
+/// left of the origin and the changed mesh right of it. Both get the same
+/// height, chosen so the original rests on z = 0: a changed mesh whose
+/// origin sits elsewhere floats or sinks next to it exactly as it would in
+/// the world.
 pub fn build(pairs: &[Pair]) -> Result<(Vec<u8>, Vec<Placed>)> {
     const MASTER: u32 = 0x0100_0000; // own records: one master before us
     let mut next = 0x800u32;
@@ -74,6 +76,7 @@ pub fn build(pairs: &[Pair]) -> Result<(Vec<u8>, Vec<Placed>)> {
             .map(|i| i.max[1] - i.min[1])
             .fold(0.0f32, f32::max);
         let centre_y = y + depth / 2.0;
+        let base_z = p.before.as_ref().unwrap_or(&p.after).min[2];
         let mut put = |item: &Item, side: f32, tag: &str| -> Result<[f32; 3]> {
             let sid = id();
             statics.push(Node::Record(stat(
@@ -87,11 +90,7 @@ pub fn build(pairs: &[Pair]) -> Result<(Vec<u8>, Vec<Placed>)> {
             } else {
                 GAP / 2.0 - item.min[0]
             };
-            let pos = [
-                x,
-                centre_y - (item.min[1] + item.max[1]) / 2.0,
-                -item.min[2],
-            ];
+            let pos = [x, centre_y - (item.min[1] + item.max[1]) / 2.0, -base_z];
             refs.push((sid, pos));
             Ok(pos)
         };
@@ -260,7 +259,7 @@ mod tests {
         let b = placed[0].before.unwrap();
         let a = placed[0].after;
         assert!(b[0] + 10.0 < a[0] - 10.0);
-        assert_eq!(b[2], 0.0);
+        assert_eq!((b[2], a[2]), (0.0, 0.0));
         assert!(placed[1].after[1] - 30.0 > placed[0].after[1] + 10.0);
         assert!(placed[1].before.is_none());
     }

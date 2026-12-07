@@ -1603,8 +1603,38 @@ fn testcell_cmd(a: TestcellArgs) -> Result<()> {
     let (bytes, placed) = testcell::build(&pairs)?;
     write_out(&a.out, testcell::PLUGIN, &bytes)?;
     let mut w = csv::Writer::from_path(a.out.join("nnvtest-index.csv"))?;
-    w.write_record(["row", "path", "original_x", "changed_x", "y", "note"])?;
-    for (p, pl) in rows.iter().zip(&placed) {
+    w.write_record([
+        "row",
+        "path",
+        "original_x",
+        "changed_x",
+        "y",
+        "bottom_shift",
+        "note",
+    ])?;
+    let mut shifted = 0;
+    for ((p, pl), pair) in rows.iter().zip(&placed).zip(&pairs) {
+        // How much higher the changed mesh's lowest point sits than the
+        // original's, relative to the origin both are placed by.
+        let (shift, note) = match &pair.before {
+            Some(b) => {
+                let shift = pair.after.min[2] - b.min[2];
+                let height = (b.max[2] - b.min[2]).max(1.0);
+                let note = if shift.abs() > (0.05 * height).max(2.0) {
+                    shifted += 1;
+                    format!(
+                        "changed mesh sits {:.0} units {} than the original: it will {} in the world",
+                        shift.abs(),
+                        if shift > 0.0 { "higher" } else { "lower" },
+                        if shift > 0.0 { "float" } else { "sink" }
+                    )
+                } else {
+                    String::new()
+                };
+                (format!("{shift:.1}"), note)
+            }
+            None => (String::new(), "no original in --data".into()),
+        };
         w.write_record([
             pl.row.to_string(),
             p.clone(),
@@ -1613,19 +1643,16 @@ fn testcell_cmd(a: TestcellArgs) -> Result<()> {
                 .unwrap_or_default(),
             format!("{:.0}", pl.after[0]),
             format!("{:.0}", pl.after[1]),
-            if pl.before.is_some() {
-                String::new()
-            } else {
-                "no original in --data".into()
-            },
+            shift,
+            note,
         ])?;
     }
     for (p, why) in &skipped {
-        w.write_record(["", p.as_str(), "", "", "", why.as_str()])?;
+        w.write_record(["", p.as_str(), "", "", "", "", why.as_str()])?;
     }
     w.flush()?;
     eprintln!(
-        "{} meshes placed ({} with their original), {} skipped; wrote {} and nnvtest-index.csv to {}",
+        "{} meshes placed ({} with their original, {shifted} higher or lower than it), {} skipped; wrote {} and nnvtest-index.csv to {}",
         pairs.len(),
         placed.iter().filter(|p| p.before.is_some()).count(),
         skipped.len(),

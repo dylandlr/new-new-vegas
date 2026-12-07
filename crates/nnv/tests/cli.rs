@@ -489,6 +489,8 @@ fn whole_pipeline_on_synthetic_data() {
         index.contains("meshes/fallout34/clutter/barrel02.nif"),
         "{index}"
     );
+    // Subdividing kept the flat bottom where it was.
+    assert!(index.contains(",0.0,"), "{index}");
 
     // --- Match it against FO4.
     let m = dir.join("match");

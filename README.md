@@ -108,8 +108,9 @@ Not done:
   here. Its README says collision is not migrated (`--no-collision`) and that
   skinned meshes need a target skeleton.
 - Placement fixes. `nnv apply` warns when a replacement's size differs from
-  the original by more than 1.5x, but a mesh with a different origin can
-  still float or sink; that shows only in game.
+  the original by more than 1.5x, and `nnv testcell` flags a replacement
+  whose lowest point sits higher or lower than the original's
+  (`bottom_shift`), but nothing moves the mesh for you yet.
 - AI upscaling quality. `nnv upscale` only runs the program you give it; the
   default arguments are Real-ESRGAN ncnn-vulkan's (`-i -o -n -s`), so check
   them against your upscaler's `--help`. Without one it uses bicubic.
@@ -233,8 +234,11 @@ Textures and meshes that got no replacement are improved last:
 Install the mod folder, then `testcell` as a second mod after it, enable
 `NNVTestCell.esp`, and in the console type `coc NNVTestCell`, then `tcl` to
 fly (the cell has no floor). Each row has Fallout 34's original on the left
-(negative X) and the changed mesh on the right; `nnvtest-index.csv` lists
-the rows. The original keeps its own mesh but uses the same texture and
+(negative X) and the changed mesh on the right, both placed at the same
+height by their origin, the way the game places them: a replacement whose
+origin differs floats or sinks next to the original just as it would in
+the world. `nnvtest-index.csv` lists the rows and flags those
+(`bottom_shift`). The original keeps its own mesh but uses the same texture and
 material paths, so with lighting fixes installed both sides show the fixed
 materials: the comparison shows shape, tangent and in-mesh shader changes.
 Skinned meshes are left out (they need a body to show properly; wear

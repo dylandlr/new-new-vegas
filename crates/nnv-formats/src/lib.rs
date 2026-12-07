@@ -20,6 +20,7 @@ pub mod fixtures;
 pub mod nif;
 pub mod paths;
 pub mod reader;
+pub mod shader;
 pub mod source;
 
 pub use error::{Error, Result};

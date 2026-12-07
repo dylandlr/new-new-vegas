@@ -39,11 +39,25 @@ pub fn fo4_mesh() -> Vec<u8> {
     b.u64(0);
     b.u32(12).u16(8).u32(0);
     blocks.push(b.into_inner());
-    // BSLightingShaderProperty (FO4): shader type, NET(name=2), then a stub
-    // tail; only the prefix is decoded.
+    // BSLightingShaderProperty (stream 130, nif.xml): shader type 0,
+    // NET(name=2, no extra data, no controller), flags, UV offset/scale,
+    // texture set 3, emissive, root material, clamp, alpha, refraction,
+    // smoothness, specular colour and strength, subsurface, rim light
+    // (FLT_MAX, so a backlight power follows), greyscale scale, fresnel,
+    // six wetness floats.
     let mut b = Writer::new();
     b.u32(0).u32(2).u32(0).i32(-1);
-    b.u32(0x8040_0201).u32(1).bytes(&[0u8; 16]).i32(3);
+    b.u32(0x8040_0201).u32(1);
+    b.f32(0.0).f32(0.0).f32(1.0).f32(1.0);
+    b.i32(3);
+    b.vec3([0.0; 3]).f32(1.0);
+    b.u32(0xFFFF_FFFF).u32(3).f32(1.0).f32(0.0);
+    b.f32(0.8).vec3([1.0; 3]).f32(1.0);
+    b.f32(0.0).f32(f32::MAX).f32(0.0);
+    b.f32(1.0).f32(5.0);
+    for _ in 0..6 {
+        b.f32(-1.0);
+    }
     blocks.push(b.into_inner());
     // BSShaderTextureSet: 2 used slots of 10
     let mut b = Writer::new();

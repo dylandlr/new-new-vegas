@@ -680,7 +680,7 @@ fn read_geometry_data(b: &[u8], bs: u32, strips: bool) -> Result<Geometry> {
     })
 }
 
-fn read_texture_set(b: &[u8]) -> Result<Vec<String>> {
+pub(crate) fn read_texture_set(b: &[u8]) -> Result<Vec<String>> {
     let mut r = Reader::new(b);
     let n = r.u32()? as usize;
     if n > 64 {

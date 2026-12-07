@@ -3,6 +3,7 @@
 //! Run `nnv help` or `nnv <command> --help`. Every command reads game files
 //! and writes only into the output folder it is given.
 
+mod apply;
 mod classify;
 mod convert76;
 mod inventory;
@@ -68,8 +69,40 @@ enum Cmd {
     Convert76(Convert76Args),
     /// Check (and optionally fix) FO4-format materials against the profile.
     Lightfix(LightfixArgs),
+    /// Write the replacements accepted in a reviewed matches.csv into the
+    /// override mod, at the Fallout 34 paths they replace.
+    Apply(ApplyArgs),
     /// Run every reader against your real game folders and write a report.
     Selftest(SelftestArgs),
+}
+
+#[derive(Args)]
+struct ApplyArgs {
+    /// `matches.csv` from `nnv match`, after review (edit `decision`,
+    /// `best_source` and `best_path` to change a choice).
+    #[arg(long)]
+    matches: PathBuf,
+    /// Fallout 34 output, used to warn when a replacement's size differs.
+    #[arg(long)]
+    fo34: Option<PathBuf>,
+    /// Fallout 4 Data folder.
+    #[arg(long)]
+    fo4: Option<PathBuf>,
+    /// Data-style folder of FO76 meshes converted to FO4 format and retargeted.
+    #[arg(long)]
+    fo76_meshes: Option<PathBuf>,
+    /// Fan-made folders as `<nexus id>=<folder>` (plugins are ignored).
+    #[arg(long, num_args = 1..)]
+    fanmade: Vec<String>,
+    /// The override mod folder.
+    #[arg(long)]
+    out: PathBuf,
+    /// Also replace skinned meshes (armour, bodies, creatures).
+    #[arg(long)]
+    include_skinned: bool,
+    /// Report file.
+    #[arg(long, default_value = "apply-report.csv")]
+    report: PathBuf,
 }
 
 #[derive(Args)]
@@ -331,6 +364,7 @@ fn main() -> Result<()> {
         Cmd::Convert76(a) => convert76_cmd(a),
         Cmd::Lightfix(a) => lightfix_cmd(a),
         Cmd::Selftest(a) => selftest_cmd(a),
+        Cmd::Apply(a) => apply_cmd(a),
     }
 }
 
@@ -992,5 +1026,63 @@ fn selftest_cmd(a: SelftestArgs) -> Result<()> {
     std::fs::write(&a.out, &report)?;
     println!("{report}");
     eprintln!("report written to {}", a.out.display());
+    Ok(())
+}
+
+fn apply_cmd(a: ApplyArgs) -> Result<()> {
+    let rows = apply::read_matches(&a.matches)?;
+    let fo34 = a
+        .fo34
+        .as_deref()
+        .map(|p| open_source(p, Some("fo34"), "fo34", true))
+        .transpose()?;
+    let fo4 = a
+        .fo4
+        .as_deref()
+        .map(|p| open_source(p, Some("fo4"), "fo4", true))
+        .transpose()?;
+    let fo76 = a
+        .fo76_meshes
+        .as_deref()
+        .map(|p| open_source(p, Some("fo76-converted"), "fo76", true))
+        .transpose()?;
+    let mut fan = Vec::new();
+    for f in &a.fanmade {
+        let (id, dir) = f
+            .split_once('=')
+            .context("--fanmade takes <nexus id>=<folder>")?;
+        let label = format!("fanmade:{id}");
+        fan.push(open_source(Path::new(dir), Some(&label), &label, true)?);
+    }
+    let sources = apply::Sources {
+        fo34: fo34.as_ref(),
+        fo4: fo4.as_ref(),
+        fo76_meshes: fo76.as_ref(),
+        fanmade: fan.iter().map(|s| (s.label.clone(), s)).collect(),
+    };
+    let done = apply::run(&rows, &sources, &a.out, a.include_skinned);
+    let mut w = csv::Writer::from_path(&a.report)?;
+    w.write_record([
+        "path",
+        "decision",
+        "candidate",
+        "status",
+        "written",
+        "warnings",
+    ])?;
+    let mut counts: std::collections::BTreeMap<&str, usize> = Default::default();
+    for d in &done {
+        *counts.entry(d.status.as_str()).or_insert(0) += 1;
+        w.write_record([
+            &d.path,
+            &d.decision,
+            &d.candidate,
+            &d.status,
+            &d.written.join(" "),
+            &d.warnings.join("; "),
+        ])?;
+    }
+    w.flush()?;
+    eprintln!("{counts:?}; report in {}", a.report.display());
     Ok(())
 }

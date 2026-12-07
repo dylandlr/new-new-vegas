@@ -1,0 +1,211 @@
+# New New Vegas tools (`nnv`)
+
+Command-line tools for a modernization layer on top of the
+[Fallout 34](https://github.com/cobaltmods/Fallout34_Installer) conversion:
+Fallout New Vegas and Fallout 3 played inside Fallout 4, with their assets
+replaced or upgraded in this order:
+
+1. a Fallout 4 asset,
+2. a Fallout 76 asset, converted to Fallout 4's formats,
+3. a fan-made Fallout 4 asset (meshes and textures only, never the mod's plugin),
+4. the original, upscaled and with more polygons.
+
+Everything `nnv` writes goes into a separate output folder that works as an
+override mod, so a Fallout 34 update never overwrites it. Personal use only.
+This repository contains code only, never game files.
+
+## What is here
+
+| Command | What it does |
+|---|---|
+| `nnv selftest` | Runs every reader against your real game folders and writes a pass/fail report. **Run this first.** |
+| `nnv inventory` | Classifies every file of a data folder (archives and loose files), counts how often each mesh is placed in the world, flags problems (FNV-era meshes, low-res textures, missing files, old material versions) and ranks what to work on. |
+| `nnv profile` | Measures Fallout 4's own materials per surface class (metal, wood, stone...): brightness, specular, gloss, environment maps. |
+| `nnv match` | Proposes a FO4, FO76 or fan-made replacement for every mesh, in the order above, and flags NCR, Legion, Strip and securitron assets with the fan-made mods to check. Writes a review table. |
+| `nnv convert76` | Converts Fallout 76 materials and textures to Fallout 4 (BGSM v20-22 to v2; `_l` + `_r` to `_s`; metal diffuse darkened) and corrects their lighting against the profile. |
+| `nnv lightfix` | Checks FO4-format materials (Fallout 34 output, ported assets) against the profile and writes fixed copies. |
+| `nnv nif retarget` | Points converted meshes at the converted materials and textures. |
+| `nnv apply` | Writes the replacements you accepted in the review table into the override mod, at the Fallout 34 paths they replace. Skips skinned meshes unless asked. |
+| `nnv ba2`, `nnv bsa` | List, extract and (BA2 only) pack archives. |
+| `nnv nif info`, `nnv material info`, `nnv material from-json`, `nnv plugin`, `nnv dds` | Inspect single files; edit a material as JSON. |
+
+Run `nnv help` or `nnv <command> --help` for every option.
+
+The code is two Rust crates: `nnv-formats` (file formats) and `nnv` (the tool).
+
+## Status: what is verified and what is not
+
+Verified:
+- All readers and writers pass tests on small synthetic files built from the
+  format documentation, including one test that runs the whole command chain
+  end to end. CI runs them on Linux and Windows.
+- Real files made by Bethesda's tools, from the public
+  [LOOT test repository](https://github.com/Ortham/testing-plugins): a FO4
+  general BA2 and texture BA2, BSA versions 103, 104 (the Fallout 3/New Vegas
+  format, here from Skyrim) and 105, and FO4 and Skyrim plugins. Every file
+  extracts byte for byte; the BA2 texture rebuilt from its chunks matches the
+  loose original exactly.
+- Real FO4 `.bgsm`/`.bgem` files (7) and FO4 and FNV meshes (7) from public
+  NIF test sets parse and write back byte for byte.
+
+Not verified yet (needs your game files; `nnv selftest` checks most of it):
+- Anything from Fallout 76: meshes, materials, archives.
+- The real game archives and the master plugins (`Fallout4.esm`,
+  `FalloutNV.esm`, `Fallout3.esm`, `SeventySix.esm`) at full size.
+- What Fallout 34's output looks like: whether its meshes use `.bgsm` files
+  or shader settings inside the mesh. `lightfix` only fixes `.bgsm` files.
+- How converted FO76 assets look in game. The conversion formulas are a
+  reasoned starting point (see below), not tuned against screenshots.
+- Match quality on real names. Matching is by file and editor-ID names, so it
+  finds `MetalBarrel01` for `NVMetalBarrel01` but cannot know that two
+  differently named objects look alike.
+
+Not done:
+- Mesh conversion from Fallout 76 (NIF stream 155) to Fallout 4 (130).
+  Convert FO76 meshes with another tool first (candidates, none tested here:
+  private200516's Mesh Converter, PyNifly in Blender), then run
+  `nnv nif retarget`.
+- Placement fixes. `nnv apply` warns when a replacement's size differs from
+  the original by more than 1.5x, but a mesh with a different origin can
+  still float or sink; that shows only in game.
+- Texture upscaling and polygon increase (step 4 of the order).
+- Collision, animations, LOD.
+
+## Get `nnv.exe`
+
+Either download it: open the repository's **Actions** tab, open the latest
+**CI** run, and download the `nnv-windows-x64` artifact.
+
+Or build it: install Rust from <https://rustup.rs>, then in this folder run
+
+```powershell
+cargo build --release
+# the tool is target\release\nnv.exe
+```
+
+## Step 1: check the readers on your files
+
+Paths below are Steam defaults; change them to yours. Leave out games you do
+not have. This reads only and takes a few minutes.
+
+```powershell
+$steam = "C:\Program Files (x86)\Steam\steamapps\common"
+.\nnv.exe selftest `
+  --fo4  "$steam\Fallout 4\Data" `
+  --fnv  "$steam\Fallout New Vegas\Data" `
+  --fo3  "$steam\Fallout 3 goty\Data" `
+  --fo76 "$steam\Fallout76\Data" `
+  --out nnv-selftest.md
+```
+
+Send `nnv-selftest.md` back. Any `FAIL` line names the files that failed.
+
+## Step 2: the pipeline
+
+```powershell
+$fo4  = "$steam\Fallout 4\Data"
+$fo76 = "$steam\Fallout76\Data"
+$fo34 = "D:\Fallout34\Data"      # wherever Fallout 34 put its files
+$work = "D:\nnv-work"
+
+# What needs work, ranked. Placement counts come from the plugins
+# (use the plugin names Fallout 34 installed).
+.\nnv.exe inventory --data $fo34 --plugins "$fo34\Fallout34.esm" `
+  --fallback $fo4 --out "$work\inventory"
+
+# Fallout 4's own lighting, per surface class.
+.\nnv.exe profile --data $fo4 --out "$work\fo4-profile.json"
+
+# Replacement proposals. Fan-made mods: unpack each into its own folder.
+.\nnv.exe match --data $fo34 --plugins "$fo34\Fallout34.esm" `
+  --fo4 $fo4 --fo4-plugins "$fo4\Fallout4.esm" `
+  --fo76 $fo76 `
+  --fanmade "68882=D:\mods\ncr-ranger" "52147=D:\mods\create-a-bot" `
+  --out "$work\match"
+# Review match\matches.csv. review.jsonl has one question per asset for a
+# language-model pass.
+
+# Convert the FO76 materials used by the meshes the review picked.
+.\nnv.exe convert76 --fo76 $fo76 --meshes "$work\match\matches.csv" `
+  --profile "$work\fo4-profile.json" --out "$work\mod"
+
+# After converting those FO76 meshes to FO4 format with another tool into
+# $work\fo76-fo4\meshes\..., point them at the converted materials:
+.\nnv.exe nif retarget "$work\fo76-fo4\meshes" "$work\fo76-ready\meshes" --converted "$work\mod"
+
+# Write the accepted replacements (fo4, fo76, fanmade rows of matches.csv)
+# at the Fallout 34 paths. Edit decision/best_path in the CSV first to
+# overrule a proposal.
+.\nnv.exe apply --matches "$work\match\matches.csv" --fo34 $fo34 --fo4 $fo4 `
+  --fo76-meshes "$work\fo76-ready" `
+  --fanmade "68882=D:\mods\ncr-ranger" "52147=D:\mods\create-a-bot" `
+  --out "$work\mod" --report "$work\apply-report.csv"
+
+# Lighting check of Fallout 34's own materials; fixed copies go to the mod.
+.\nnv.exe lightfix --data $fo34 --fallback $fo4 --profile "$work\fo4-profile.json" `
+  --out "$work\lightfix.jsonl" --apply "$work\mod"
+```
+
+`$work\mod` is the override mod. For testing, copy its folders into the
+Fallout 4 `Data` folder as loose files; Fallout 4 only lets loose files
+override archives with `bInvalidateOlderFiles=1` and `sResourceDataDirsFinal=`
+under `[Archive]` in `Fallout4Custom.ini`. To ship it as archives instead:
+
+```powershell
+.\nnv.exe ba2 pack "$work\mod" "NNV - Main.ba2"
+.\nnv.exe ba2 pack "$work\mod" "NNV - Textures.ba2" --textures
+```
+
+Fallout 4 loads archives named after a plugin, so these also need an empty
+`NNV.esp` (made in xEdit or the Creation Kit) loaded after Fallout 34.
+
+## How the FO76 conversion works
+
+Fallout 76 materials are physically based: `_l` holds smoothness (red) and
+ambient occlusion (green), `_r` holds the reflectance colour F0. Fallout 4
+uses one `_s` map: specular level in red, gloss in green.
+
+- `_s` red = square root of the F0 luminance (linear): about 0.2 for paint,
+  plastic or wood (F0 = 0.04), about 0.9 for bright metal.
+- `_s` green = smoothness times the material's smoothness value. Unchanged by
+  default; `--gloss-curve ggx` matches the highlight width instead, through
+  the GGX-to-Phong relation and a FO4 exponent of 2^(9 x gloss). That
+  exponent is the approximation fo76utils uses, unverified against FO4.
+- Diffuse is multiplied by (1 - F0 luminance) in linear light. Fallout 76
+  blends metal diffuse toward the reflection, so bare metal albedo barely
+  shows there; at full strength under Fallout 4's model, metals look like
+  painted plastic.
+- `--bake-ao 0.5` multiplies diffuse by the AO map at half strength; FO4
+  materials have no AO slot. Off by default.
+- The material's specular colour is the average F0 hue of its metal texels.
+- With `--profile`, the result is pulled into the band (10th to 90th
+  percentile) of FO4 materials of the same class: `specular_mult` and
+  `smoothness` move to the nearest edge, environment mapping is turned on with
+  FO4's usual cubemap where most FO4 materials of that class use one, and the
+  diffuse is rescaled when its brightness is outside the band.
+- Output goes under `materials\NNV76\` and `textures\NNV76\` so it never
+  replaces a Fallout 4 file of the same name.
+
+## Formats and sources
+
+| Format | Source |
+|---|---|
+| BA2 (FO4/FO76) | the `bsa` C++ library (Ryan-rsm-McKenzie), xEdit's archive reader |
+| BSA v103-105 | the `bsa` library, xEdit's archive reader |
+| NIF | niftools `nif.xml` |
+| BGSM/BGEM v1-22 | ousnius' Material Editor |
+| Plugins | xEdit record definitions |
+| DDS | Microsoft DirectX documentation |
+| FO76 material model | fo76utils |
+
+## Tests
+
+```sh
+cargo test --workspace
+```
+
+Optional real-file tests, skipped unless the variable is set:
+
+- `NNV_TESTING_PLUGINS`: a clone of <https://github.com/Ortham/testing-plugins>.
+- `NNV_REAL_SAMPLES`: a folder of `.nif`, `.bgsm` and `.bgem` files (any
+  you have); each must parse and write back byte for byte.

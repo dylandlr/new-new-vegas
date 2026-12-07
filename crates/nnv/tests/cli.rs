@@ -312,6 +312,28 @@ fn whole_pipeline_on_synthetic_data() {
         1
     );
 
+    // --- Apply the accepted FO4 replacement at the Fallout 34 path.
+    let modd = dir.join("mod");
+    let rep = dir.join("apply.csv");
+    nnv(&[
+        &"apply",
+        &"--matches",
+        &m.join("matches.csv"),
+        &"--fo4",
+        &fo4,
+        &"--fo34",
+        &fo34,
+        &"--out",
+        &modd,
+        &"--report",
+        &rep,
+    ]);
+    assert_eq!(
+        std::fs::read(modd.join("meshes/fallout34/clutter/metalbarrel01.nif")).unwrap(),
+        fixtures::fo4_mesh()
+    );
+    assert!(std::fs::read_to_string(&rep).unwrap().contains(",written,"));
+
     // --- Lightfix over the FO4 materials themselves. With six samples the
     // darkest diffuse sits below its own p10, so it gets a diffuse scale;
     // that is a texture change, so no material file is written for it.

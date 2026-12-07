@@ -198,7 +198,6 @@ impl DataSource {
     }
 
     /// True when the canonical path exists in this source.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn contains(&self, path: &str) -> bool {
         self.files.contains_key(&paths::normalize(path))
     }

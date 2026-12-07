@@ -6,7 +6,7 @@
 
 use crate::vfs::{DataSource, Location};
 use nnv_formats::bgsm::Material;
-use nnv_formats::{dds, esp, nif, shader};
+use nnv_formats::{dds, esp, geometry, nif, shader};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -70,12 +70,18 @@ fn where_from(src: &DataSource, p: &str) -> String {
     }
 }
 
-fn check_nifs(src: &DataSource, paths: &[&String]) -> (Check, Check, Check) {
-    let parts: Vec<(Check, Check, Check)> = paths
+type NifChecks = (Check, Check, Check, Check);
+
+fn check_nifs(src: &DataSource, paths: &[&String]) -> NifChecks {
+    let parts: Vec<NifChecks> = paths
         .par_iter()
         .map(|p| {
-            let (mut parse, mut trip, mut shade) =
-                (Check::default(), Check::default(), Check::default());
+            let (mut parse, mut trip, mut shade, mut geo) = (
+                Check::default(),
+                Check::default(),
+                Check::default(),
+                Check::default(),
+            );
             match src.read(p).and_then(|b| {
                 let n = nif::Nif::parse(&b)?;
                 Ok((n, b))
@@ -116,20 +122,46 @@ fn check_nifs(src: &DataSource, paths: &[&String]) -> (Check, Check, Check) {
                                 Err(e) => shade.bad(format!("{p} block {i}: {e:#}")),
                             }
                         }
+                        // Vertex data must decode and encode back unchanged,
+                        // or nnv subdivide cannot be trusted with the mesh.
+                        for (i, r) in geometry::shapes(&n) {
+                            match r.and_then(|g| Ok((g.to_block()?, g))) {
+                                Ok((bytes, g)) if bytes == n.blocks[i] => {
+                                    geo.ok();
+                                    geo.note(n.block_type(i).to_string());
+                                    if g.is_skinned() {
+                                        geo.note("skinned");
+                                    }
+                                    if g.attributes() & geometry::attr::FULL_PRECISION != 0 {
+                                        geo.note("full precision");
+                                    }
+                                }
+                                Ok(_) => {
+                                    geo.bad(format!("{p} block {i}: written back differently"))
+                                }
+                                Err(e) => geo.bad(format!("{p} block {i}: {e:#}")),
+                            }
+                        }
                     }
                 }
                 Err(e) => parse.bad(format!("{p} [{}]: {e:#}", where_from(src, p))),
             }
-            (parse, trip, shade)
+            (parse, trip, shade, geo)
         })
         .collect();
-    let (mut a, mut b, mut c) = (Check::default(), Check::default(), Check::default());
-    for (x, y, z) in parts {
+    let (mut a, mut b, mut c, mut d) = (
+        Check::default(),
+        Check::default(),
+        Check::default(),
+        Check::default(),
+    );
+    for (x, y, z, w) in parts {
         a.merge(x);
         b.merge(y);
         c.merge(z);
+        d.merge(w);
     }
-    (a, b, c)
+    (a, b, c, d)
 }
 
 fn check_materials(src: &DataSource, paths: &[&String]) -> (Check, Check) {
@@ -294,10 +326,11 @@ pub fn run_one(label: &str, data: &Path, per_type: usize, plugins: &[&str], out:
 
     let t = Instant::now();
     let nifs = pick(&src, &[".nif"], per_type);
-    let (parse, trip, shade) = check_nifs(&src, &nifs);
+    let (parse, trip, shade, geo) = check_nifs(&src, &nifs);
     section(out, &format!("NIF parse ({} sampled)", nifs.len()), &parse);
     section(out, "NIF byte-exact round trip", &trip);
     section(out, "FO4 lighting shader layout", &shade);
+    section(out, "FO4 mesh vertex data round trip", &geo);
 
     let mats = pick(&src, &[".bgsm", ".bgem"], per_type);
     let (parse, trip) = check_materials(&src, &mats);
@@ -347,6 +380,12 @@ pub fn run_one(label: &str, data: &Path, per_type: usize, plugins: &[&str], out:
                     "{} cells with precombined meshes holding {combined} placements",
                     pl.combined_cells
                 ));
+                if pl.bad_xcri > 0 {
+                    c.bad(format!(
+                        "{name}: {} cells with an unreadable precombined reference list",
+                        pl.bad_xcri
+                    ));
+                }
                 c.note(format!("{refs} REFR/ACHR/ACRE records"));
                 c.note(format!("{} static collections", pl.collections.len()));
                 c.note(format!("{} masters", pl.masters.len()));

@@ -78,6 +78,8 @@ pub struct Plugin {
     pub precombined: HashMap<FormKey, u32>,
     /// Cells with a non-empty precombined reference list.
     pub combined_cells: u32,
+    /// Cells whose precombined reference list could not be read.
+    pub bad_xcri: u32,
 }
 
 impl Plugin {
@@ -116,6 +118,7 @@ impl Plugin {
             record_counts: BTreeMap::new(),
             precombined: HashMap::new(),
             combined_cells: 0,
+            bad_xcri: 0,
         };
         // References of the most recent CELL that are inside its precombined
         // meshes; a cell's references follow it in its children group.
@@ -173,9 +176,12 @@ impl Plugin {
                     };
                     for (fty, fdata) in fields(data)? {
                         if fty == *b"XCRI" {
-                            combined = combined_refs(fdata).map_err(|e| {
-                                Error::invalid(format!("CELL {form:08X} XCRI: {e}"))
-                            })?;
+                            // A list we cannot read must not cost the whole
+                            // plugin: count it and treat the cell as plain.
+                            match combined_refs(fdata) {
+                                Ok(c) => combined = c,
+                                Err(_) => p.bad_xcri += 1,
+                            }
                         }
                     }
                     if !combined.is_empty() {
@@ -611,9 +617,23 @@ pub(crate) mod tests {
         assert_eq!(p.placements[&k], 4);
         assert_eq!(p.precombined[&k], 2);
         assert_eq!(p.combined_cells, 1);
+        assert_eq!(p.bad_xcri, 0);
         let uses = model_placements(&[p]);
         let u = &uses["meshes/clutter/barrel01.nif"];
         assert_eq!((u.placements, u.precombined), (4, 2));
+    }
+
+    #[test]
+    fn unreadable_precombined_list_does_not_fail_the_plugin() {
+        let mut hdr = Writer::new();
+        field(&mut hdr, b"HEDR", &[0u8; 12]);
+        let mut out = record(b"TES4", 0, 0, &hdr.into_inner());
+        let mut cell = Writer::new();
+        // Claims 5 references but holds none.
+        field(&mut cell, b"XCRI", &[0, 0, 0, 0, 5, 0, 0, 0]);
+        out.extend(group(b"CELL", &record(b"CELL", 0, 0x700, &cell.into_inner())));
+        let p = Plugin::parse("Test.esm", &out).unwrap();
+        assert_eq!((p.bad_xcri, p.combined_cells), (1, 0));
     }
 
     #[test]

@@ -14,6 +14,7 @@ pub mod bgsm;
 pub mod bsa;
 pub mod dds;
 pub mod error;
+pub mod nif;
 pub mod paths;
 pub mod reader;
 pub mod source;

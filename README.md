@@ -71,6 +71,12 @@ Not verified yet (needs your game files; `nnv selftest` checks most of it):
   as `inline_shader`, and `nnv lightfix --meshes` checks them. The inline
   shader layout parses exactly on the 5 shaders of 4 real FO4 meshes;
   `nnv selftest` checks it on many more.
+- Colour space of converted FO76 diffuse maps. `nnv convert76` writes the
+  ones it changes as plain (non-sRGB) BC1/BC3. That is right if Fallout 4's
+  own colour textures are plain too; the texture lines of `nnv selftest`
+  list every format seen per game, which settles it. `upscale` and
+  `lightfix` keep each texture's own sRGB flag, so they never change how
+  bright a texture samples.
 - How converted FO76 assets look in game. The conversion formulas are a
   reasoned starting point (see below), not tuned against screenshots.
 - How subdivided meshes look in game. On two real FO4 meshes the output

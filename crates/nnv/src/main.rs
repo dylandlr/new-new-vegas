@@ -1204,7 +1204,8 @@ fn lightfix_cmd(a: LightfixArgs) -> Result<()> {
                             dds::Format::Bc1 | dds::Format::Bc1Srgb => dds::Format::Bc1,
                             _ if img.pixels().any(|p| p[3] < 255) => dds::Format::Bc3,
                             _ => dds::Format::Bc1,
-                        };
+                        }
+                        .with_srgb(dd.info.format.is_srgb());
                         write_out(out, dp, &dds::Dds::encode(&img, f, dds::MipFilter::Srgb, true)?)?;
                         written.push(dp.clone());
                     }

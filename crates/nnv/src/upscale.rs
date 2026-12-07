@@ -61,7 +61,14 @@ pub struct Row {
     pub notes: Vec<String>,
 }
 
+/// The format to write an upscaled texture in, keeping the input's sRGB
+/// flag so it samples as bright as before.
 fn output_format(input: Format, img: &Image, role: &str) -> (Format, Option<String>) {
+    let (f, note) = output_format_plain(input, img, role);
+    (f.with_srgb(input.is_srgb()), note)
+}
+
+fn output_format_plain(input: Format, img: &Image, role: &str) -> (Format, Option<String>) {
     let alpha = img.pixels().any(|p| p[3] < 255);
     let f = match input {
         Format::Bc1 | Format::Bc1Srgb if !alpha => Format::Bc1,
@@ -323,6 +330,29 @@ mod tests {
         let p = root.join(rel);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, bytes).unwrap();
+    }
+
+    #[test]
+    fn srgb_textures_stay_srgb() {
+        let opaque = Image::filled(8, 8, [200, 100, 50, 255]);
+        let clear = Image::filled(8, 8, [200, 100, 50, 10]);
+        for (input, img, want) in [
+            (Format::Bc1Srgb, &opaque, Format::Bc1Srgb),
+            (Format::Bc1Srgb, &clear, Format::Bc3Srgb),
+            (Format::Bc7Srgb, &opaque, Format::Bc1Srgb),
+            (Format::Bc1, &opaque, Format::Bc1),
+            (Format::Rgba8Srgb, &opaque, Format::Rgba8Srgb),
+        ] {
+            let (f, _) = output_format(input, img, "diffuse");
+            assert_eq!(f, want, "{input:?}");
+            // The flag must survive into the written file.
+            let bytes = Dds::encode(img, f, MipFilter::Srgb, true).unwrap();
+            assert_eq!(Dds::parse(&bytes).unwrap().info.format, want);
+        }
+        assert_eq!(
+            output_format(Format::Bc7Srgb, &opaque, "normal").0,
+            Format::Bc5
+        );
     }
 
     #[test]

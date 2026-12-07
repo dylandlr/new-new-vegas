@@ -47,6 +47,9 @@ pub struct Fix {
     /// Turn environment mapping on with this cubemap (path under `textures\`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub envmap: Option<String>,
+    /// Turn shadow receiving on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub receive_shadows: Option<bool>,
     /// Multiply diffuse texels (linear light) by this. Texture rewrite only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diffuse_scale: Option<f32>,
@@ -61,7 +64,10 @@ impl Fix {
 
     /// True when the material file itself would change.
     pub fn changes_material(&self) -> bool {
-        self.specular_mult.is_some() || self.smoothness.is_some() || self.envmap.is_some()
+        self.specular_mult.is_some()
+            || self.smoothness.is_some()
+            || self.envmap.is_some()
+            || self.receive_shadows.is_some()
     }
 }
 
@@ -136,6 +142,19 @@ pub fn assess(
         ));
         a.fix.diffuse_scale = Some(target / l);
     }
+    // Fallout 34 writes every material with shadow receiving off, which
+    // leaves its surfaces lit inside shadows. Turned on only for classes
+    // where most Fallout 4 materials have it on.
+    if !m.receive_shadows
+        && let Some(f) = cp.receive_shadows_fraction
+        && f >= 0.5
+    {
+        a.findings.push(format!(
+            "no_shadows:{:.0}% of FO4 {class} materials receive shadows",
+            f * 100.0
+        ));
+        a.fix.receive_shadows = Some(true);
+    }
     if cp.envmap_fraction >= 0.5
         && !m.base.environment_mapping
         && let Some((cube, _)) = cp.envmaps.first()
@@ -204,6 +223,9 @@ fn check_gloss(m: &Bgsm, me: &Measured, cp: &ClassProfile, opts: &FixOptions, a:
 
 /// Apply the material part of a fix.
 pub fn apply(m: &mut Bgsm, fix: &Fix) {
+    if let Some(v) = fix.receive_shadows {
+        m.receive_shadows = v;
+    }
     if let Some(v) = fix.specular_mult {
         m.specular_mult = v;
     }
@@ -315,6 +337,7 @@ mod tests {
                 smoothness: Stat::default(),
                 envmap_fraction: 0.8,
                 envmaps: vec![("textures/shared/cubemaps/testcube.dds".into(), 40)],
+                receive_shadows_fraction: Some(0.9),
             },
         );
         p
@@ -383,6 +406,34 @@ mod tests {
         );
         assert!(!again.fix.changes_material(), "{:?}", again.fix);
         assert_eq!(again.fix.diffuse_scale, None, "{:?}", again.findings);
+    }
+
+    #[test]
+    fn shadow_receiving_comes_back_where_fo4_has_it() {
+        let mut m = mat();
+        m.receive_shadows = false;
+        let run =
+            |prof: &Profile| assess(&m, None, None, None, "metal", prof, &FixOptions::default());
+        let a = run(&metal_profile());
+        assert_eq!(a.fix.receive_shadows, Some(true), "{a:?}");
+        assert!(a.fix.changes_material());
+        let mut fixed = m.clone();
+        apply(&mut fixed, &a.fix);
+        assert!(fixed.receive_shadows);
+        // A profile made before the fraction was measured changes nothing,
+        // and neither does one where Fallout 4 mostly has it off.
+        let mut old = metal_profile();
+        old.classes
+            .get_mut("metal")
+            .unwrap()
+            .receive_shadows_fraction = None;
+        assert_eq!(run(&old).fix.receive_shadows, None);
+        let mut off = metal_profile();
+        off.classes
+            .get_mut("metal")
+            .unwrap()
+            .receive_shadows_fraction = Some(0.2);
+        assert_eq!(run(&off).fix.receive_shadows, None);
     }
 
     #[test]

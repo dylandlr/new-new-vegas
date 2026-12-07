@@ -163,7 +163,7 @@ struct TangentsArgs {
     #[arg(long, default_value_t = 45.0)]
     max_angle: f32,
     /// Rebuild a shape when more than this share of its vertices are off.
-    #[arg(long, default_value_t = 0.05)]
+    #[arg(long, default_value_t = 0.2)]
     max_share: f32,
     /// Also add tangent data to shapes that have UVs and normals but none.
     #[arg(long)]
@@ -1178,7 +1178,9 @@ fn lightfix_cmd(a: LightfixArgs) -> Result<()> {
                     Some(out) => vfs::read_mod_first(out, &src, path)?.0,
                     None => src.read(path)?,
                 };
-                let Material::Bgsm(m) = Material::parse(&bytes)? else { unreachable!() };
+                let Material::Bgsm(m) = Material::parse(&bytes)? else {
+                    return Ok(serde_json::json!({"material": path, "skipped": "holds a .bgem"}));
+                };
                 if m.base.version != 2 {
                     return Ok(serde_json::json!({"material": path, "skipped": format!("version {}", m.base.version)}));
                 }
@@ -1192,7 +1194,9 @@ fn lightfix_cmd(a: LightfixArgs) -> Result<()> {
                     if a2.fix.changes_material() {
                         let mut fixed = (*m).clone();
                         lightfix::apply(&mut fixed, &a2.fix);
-                        write_out(out, path, &Material::Bgsm(Box::new(fixed)).to_bytes())?;
+                        // Kept in the original's form (Fallout 34's JSON stays JSON).
+                        let fixed = Material::Bgsm(Box::new(fixed)).to_bytes_like(&bytes)?;
+                        write_out(out, path, &fixed)?;
                         written.push((*path).clone());
                     }
                     if a.rewrite_textures

@@ -19,6 +19,7 @@ pub mod esp;
 #[doc(hidden)]
 pub mod fixtures;
 pub mod geometry;
+pub mod material_json;
 pub mod nif;
 pub mod paths;
 pub mod plugin_write;

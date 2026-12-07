@@ -689,14 +689,14 @@ impl Image {
         }
     }
 
-    /// Iterate pixels as 4-byte slices.
-    pub fn pixels(&self) -> impl Iterator<Item = &[u8]> {
-        self.data.chunks_exact(4)
+    /// Iterate pixels as RGBA arrays.
+    pub fn pixels(&self) -> impl Iterator<Item = &[u8; 4]> {
+        self.data.as_chunks::<4>().0.iter()
     }
 
-    /// Iterate pixels mutably as 4-byte slices.
-    pub fn pixels_mut(&mut self) -> impl Iterator<Item = &mut [u8]> {
-        self.data.chunks_exact_mut(4)
+    /// Iterate pixels mutably as RGBA arrays.
+    pub fn pixels_mut(&mut self) -> impl Iterator<Item = &mut [u8; 4]> {
+        self.data.as_chunks_mut::<4>().0.iter_mut()
     }
 
     /// Bilinear resample to a new size. Used to bring maps of different
@@ -1194,6 +1194,6 @@ mod tests {
     fn resize_preserves_flat_colour() {
         let img = Image::filled(4, 4, [10, 20, 30, 40]);
         let big = img.resize(9, 7);
-        assert!(big.pixels().all(|p| p == [10, 20, 30, 40]));
+        assert!(big.pixels().all(|p| *p == [10, 20, 30, 40]));
     }
 }

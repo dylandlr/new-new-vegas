@@ -1772,13 +1772,34 @@ fn tangents_cmd(a: TangentsArgs) -> Result<()> {
         "off",
         "degenerate",
         "result",
+        "fit_ours",
+        "fit_best",
+        "fit_best_share",
+        "right_handed",
+        "median_t_deg",
+        "median_b_deg",
     ])?;
     let (mut meshes, mut fixed, mut added, mut unreadable) = (0, 0, 0, 0);
     for (p, r) in &results {
         match r {
             Err(e) => {
                 unreadable += 1;
-                w.write_record([p.as_str(), "", "", "", "", "", "", &format!("{e:#}")])?;
+                w.write_record([
+                    p.as_str(),
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    &format!("{e:#}"),
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                    "",
+                ])?;
             }
             Ok(rep) => {
                 if rep.iter().any(|r| r.changed) {
@@ -1799,6 +1820,22 @@ fn tangents_cmd(a: TangentsArgs) -> Result<()> {
                         &s.off.to_string(),
                         &s.degenerate.to_string(),
                         &s.result,
+                        &s.fit
+                            .as_ref()
+                            .map_or(String::new(), |f| format!("{:.3}", f.ours)),
+                        &s.fit.as_ref().map_or(String::new(), |f| f.best.clone()),
+                        &s.fit
+                            .as_ref()
+                            .map_or(String::new(), |f| format!("{:.3}", f.best_share)),
+                        &s.fit
+                            .as_ref()
+                            .map_or(String::new(), |f| format!("{:.3}", f.right_handed)),
+                        &s.fit
+                            .as_ref()
+                            .map_or(String::new(), |f| format!("{:.1}", f.median_t)),
+                        &s.fit
+                            .as_ref()
+                            .map_or(String::new(), |f| format!("{:.1}", f.median_b)),
                     ])?;
                 }
             }

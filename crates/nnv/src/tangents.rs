@@ -56,6 +56,83 @@ pub struct ShapeReport {
     pub result: String,
     /// True when the shape was changed.
     pub changed: bool,
+    /// How the stored frames compare with the UV directions, over judged
+    /// vertices with a usable stored frame (see [`FrameFit`]).
+    pub fit: Option<FrameFit>,
+}
+
+/// Which way round a shape's stored frames are. Each of the 8 assignments
+/// of the UV directions (tangent along +/-V or +/-U, bitangent along the
+/// other axis, either sign) is scored by the share of vertices where both
+/// stored vectors are within the angle limit of it.
+#[derive(Debug, Clone, Default)]
+pub struct FrameFit {
+    /// Share fitting the convention this tool writes (tangent +V, bitangent +U).
+    pub ours: f32,
+    /// The best-fitting assignment, e.g. `t+u b+v`.
+    pub best: String,
+    /// Its share.
+    pub best_share: f32,
+    /// Share where the bitangent is on the side of normal x tangent.
+    pub right_handed: f32,
+    /// Median angle of the stored tangent from +V and bitangent from +U.
+    pub median_t: f32,
+    pub median_b: f32,
+}
+
+fn frame_fit(shape: &TriShape, frames: &[Option<Frame>], limit: f32) -> Option<FrameFit> {
+    let names = [
+        "t+v b+u", "t+v b-u", "t-v b+u", "t-v b-u", "t+u b+v", "t+u b-v", "t-u b+v", "t-u b-v",
+    ];
+    let mut hits = [0usize; 8];
+    let (mut n, mut rh) = (0usize, 0usize);
+    let (mut at, mut ab) = (Vec::new(), Vec::new());
+    for (v, f) in shape.vertices.iter().zip(frames) {
+        let Some((fv, fu)) = f else { continue };
+        let (t, b) = stored(shape, v);
+        if len(t) < 0.5 || len(b) < 0.5 {
+            continue;
+        }
+        n += 1;
+        if dot(b, cross(v.normal, t)) > 0.0 {
+            rh += 1;
+        }
+        at.push(angle_deg(t, *fv));
+        ab.push(angle_deg(b, *fu));
+        let neg = |x: [f32; 3]| [-x[0], -x[1], -x[2]];
+        let cands = [
+            (*fv, *fu),
+            (*fv, neg(*fu)),
+            (neg(*fv), *fu),
+            (neg(*fv), neg(*fu)),
+            (*fu, *fv),
+            (*fu, neg(*fv)),
+            (neg(*fu), *fv),
+            (neg(*fu), neg(*fv)),
+        ];
+        for (k, (ct, cb)) in cands.iter().enumerate() {
+            if angle_deg(t, *ct) <= limit && angle_deg(b, *cb) <= limit {
+                hits[k] += 1;
+            }
+        }
+    }
+    if n == 0 {
+        return None;
+    }
+    let share = |h: usize| h as f32 / n as f32;
+    let (k, &h) = hits.iter().enumerate().max_by_key(|(_, h)| **h)?;
+    let median = |mut x: Vec<f32>| {
+        x.sort_by(f32::total_cmp);
+        x[x.len() / 2]
+    };
+    Some(FrameFit {
+        ours: share(hits[0]),
+        best: names[k].to_string(),
+        best_share: share(h),
+        right_handed: share(rh),
+        median_t: median(at),
+        median_b: median(ab),
+    })
 }
 
 type Frame = ([f32; 3], [f32; 3]);
@@ -191,18 +268,21 @@ fn check(shape: &mut TriShape, opts: &Options, rep: &mut ShapeReport) -> Result<
         return Ok(true);
     }
     let limit = opts.max_angle.clamp(0.0, 180.0);
+    rep.fit = frame_fit(shape, &frames, limit);
+    // Only vertices whose UVs give a direction are judged: a zero frame
+    // where the UVs give none (collapsed or unused UVs) is what Bethesda's
+    // own effects and decals carry, and no rebuild could do better there.
     for (v, f) in shape.vertices.iter().zip(&frames) {
+        let Some((ft, fb)) = f else { continue };
         let (t, b) = stored(shape, v);
         if len(t) < 0.5 || len(b) < 0.5 {
             rep.degenerate += 1;
-        } else if let Some((ft, fb)) = f
-            && (angle_deg(t, *ft) > limit || angle_deg(b, *fb) > limit)
-        {
+        } else if angle_deg(t, *ft) > limit || angle_deg(b, *fb) > limit {
             rep.off += 1;
         }
     }
     let bad = (rep.off + rep.degenerate) as f32;
-    let base = rep.measured.max(rep.degenerate).max(1) as f32;
+    let base = rep.measured.max(1) as f32;
     if bad / base <= opts.max_share {
         rep.result = "ok".into();
         return Ok(false);

@@ -64,10 +64,12 @@ Not verified yet (needs your game files; `nnv selftest` checks most of it):
   differently named objects look alike.
 
 Not done:
-- Mesh conversion from Fallout 76 (NIF stream 155) to Fallout 4 (130).
-  Convert FO76 meshes with another tool first (candidates, none tested here:
-  private200516's Mesh Converter, PyNifly in Blender), then run
-  `nnv nif retarget`.
+- Mesh conversion from Fallout 76 (NIF stream 155) to Fallout 4 (130). Use
+  [Mesh Converter](https://github.com/private200516/MeshConverter) (GPL-3.0,
+  Windows) for that step; it keeps the `meshes\...` paths and does not touch
+  materials or textures, which is the part `nnv convert76` does. Not tested
+  here. Its README says collision is not migrated (`--no-collision`) and that
+  skinned meshes need a target skeleton.
 - Placement fixes. `nnv apply` warns when a replacement's size differs from
   the original by more than 1.5x, but a mesh with a different origin can
   still float or sink; that shows only in game.
@@ -132,8 +134,10 @@ $work = "D:\nnv-work"
 .\nnv.exe convert76 --fo76 $fo76 --meshes "$work\match\matches.csv" `
   --profile "$work\fo4-profile.json" --out "$work\mod"
 
-# After converting those FO76 meshes to FO4 format with another tool into
-# $work\fo76-fo4\meshes\..., point them at the converted materials:
+# Convert the FO76 meshes the review picked to FO4 format with Mesh Converter
+# (its CLI, from its README):
+#   python batch_nif.py <fo76 meshes> "$work\fo76-fo4" --direction 76-to-4 --no-collision
+# then point them at the converted materials:
 .\nnv.exe nif retarget "$work\fo76-fo4\meshes" "$work\fo76-ready\meshes" --converted "$work\mod"
 
 # Write the accepted replacements (fo4, fo76, fanmade rows of matches.csv)

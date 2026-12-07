@@ -115,7 +115,8 @@ Not done:
   here. Its README says collision is not migrated (`--no-collision`) and that
   skinned meshes need a target skeleton. `nnv apply` makes up for the
   collision: a replacement without any gets the Fallout 34 original's
-  collision when their sizes are within 1.25x of each other, the original
+  collision when their sizes are within 1.25x of each other, their centres
+  are within a quarter of that size of each other, the original
   has exactly one Fallout 4 collision object on untransformed nodes, and it
   has no animation. Otherwise the report says why not. The collision object
   and its Havok data are copied as they are (the layout checks out on a real

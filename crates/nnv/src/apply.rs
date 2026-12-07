@@ -97,6 +97,24 @@ fn write(out: &Path, canonical: &str, bytes: &[u8]) -> Result<()> {
     crate::vfs::write_atomic(out, canonical, bytes)
 }
 
+/// How far apart the centres of two meshes' bounds are, as a fraction of
+/// the larger one's size.
+fn offset(a: Option<&nif::Summary>, b: &nif::Summary) -> Option<f32> {
+    let (a, b) = (a?.bounds?, b.bounds?);
+    let size = (0..3)
+        .map(|k| (a[k + 3] - a[k]).max(b[k + 3] - b[k]))
+        .fold(0f32, f32::max);
+    if size <= 0.0 {
+        return None;
+    }
+    let d = (0..3)
+        .map(|k| ((a[k] + a[k + 3]) - (b[k] + b[k + 3])) / 2.0)
+        .map(|x| x * x)
+        .sum::<f32>()
+        .sqrt();
+    Some(d / size)
+}
+
 /// Apply every row. `include_skinned` allows skinned meshes through.
 pub fn run(rows: &[Decision], src: &Sources, out: &Path, include_skinned: bool) -> Vec<Applied> {
     let mut claimed: BTreeSet<String> = BTreeSet::new();
@@ -179,8 +197,9 @@ fn apply_one(
         .fo34
         .and_then(|f| f.read(&d.path).ok())
         .and_then(|b| nif::Nif::parse(&b).ok());
+    let orig_summary = original.as_ref().map(|n| n.summary());
     let mut ratio = None;
-    if let Some(old) = original.as_ref().and_then(|n| n.summary().size())
+    if let Some(old) = orig_summary.as_ref().and_then(|o| o.size())
         && let Some(new) = s.size()
     {
         let r = new / old.max(1e-3);
@@ -202,8 +221,13 @@ fn apply_one(
             None => "no collision in the replacement".to_string(),
             Some(Ok(None)) => "no collision (the original has none either)".to_string(),
             Some(Err(e)) => format!("no collision in the replacement; the original's can't be reused: {e}"),
-            Some(Ok(Some(c))) => match ratio {
-                Some(r) if (0.8..=1.25).contains(&r) => {
+            Some(Ok(Some(c))) => match (ratio, offset(orig_summary.as_ref(), &s)) {
+                (_, Some(off)) if off > 0.25 => format!(
+                    "no collision in the replacement; the original's is not reused because the \
+                     two sit differently around their origin (centres {:.0}% of the size apart)",
+                    off * 100.0
+                ),
+                (Some(r), _) if (0.8..=1.25).contains(&r) => {
                     let mut n = nif::Nif::parse(&bytes)?;
                     match collision::give(&mut n, &c) {
                         Ok(()) => {
@@ -216,10 +240,10 @@ fn apply_one(
                         ),
                     }
                 }
-                Some(r) => format!(
+                (Some(r), _) => format!(
                     "no collision in the replacement; the original's is not reused because the sizes differ (x{r:.2})"
                 ),
-                None => "no collision in the replacement; the original's is not reused because the sizes are unknown".to_string(),
+                (None, _) => "no collision in the replacement; the original's is not reused because the sizes are unknown".to_string(),
             },
         };
         a.warnings.push(msg);
@@ -445,5 +469,28 @@ mod tests {
         );
         let got = nif::Nif::parse(&std::fs::read(out.join("meshes/can01.nif")).unwrap()).unwrap();
         assert_eq!(collision::take(&got).unwrap(), Some(c));
+
+        // The same can, modelled 20 units higher above its origin: the
+        // original's collision would float below it.
+        let mut high = nif::Nif::parse(&fixtures::fo4_mesh()).unwrap();
+        high.blocks[1][80..84].copy_from_slice(&30f32.to_le_bytes());
+        put(&dir.join("fo76"), "meshes/can01.nif", &high.to_bytes());
+        let fo76 = DataSource::open("fo76", &dir.join("fo76"), true).unwrap();
+        let src = Sources {
+            fo76_meshes: Some(&fo76),
+            ..src
+        };
+        let out = dir.join("out2");
+        let done = run(&rows, &src, &out, false);
+        assert!(
+            done[0]
+                .warnings
+                .iter()
+                .any(|w| w.contains("sit differently around their origin")),
+            "{:?}",
+            done[0].warnings
+        );
+        let got = nif::Nif::parse(&std::fs::read(out.join("meshes/can01.nif")).unwrap()).unwrap();
+        assert_eq!(collision::take(&got).unwrap(), None);
     }
 }

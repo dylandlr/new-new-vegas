@@ -226,9 +226,10 @@ a lighting fix survives the polygon increase, and a mesh `apply` replaced
 gets its lighting checked instead of being overwritten with Fallout 34's
 original. Run them in the order above. Running `upscale` or `subdivide`
 again skips files that are already bigger in the mod folder, and a second
-`tangents` run finds nothing left to rebuild. `lightfix` re-checks the
-fixed copy; whether a second pass changes it again is untested. To redo a
-step from scratch, delete its files from the mod folder first.
+`tangents` run finds nothing left to rebuild. A second `lightfix` pass
+over its own fixes changes nothing in the tests (a material and an inline
+shader; not yet seen on real files). To redo a step from scratch, delete
+its files from the mod folder first.
 
 How `nnv subdivide` works: each level (`--levels`, default 1) splits every
 triangle into four. New points on smooth edges sit on the curve the

@@ -198,6 +198,7 @@ impl DataSource {
     }
 
     /// True when the canonical path exists in this source.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn contains(&self, path: &str) -> bool {
         self.files.contains_key(&paths::normalize(path))
     }
@@ -246,16 +247,5 @@ impl DataSource {
                 }
             },
         }
-    }
-}
-
-/// Several sources searched in order; the first that has a path wins.
-pub struct Stack<'a>(pub Vec<&'a DataSource>);
-
-impl Stack<'_> {
-    /// Which source has this path, if any.
-    pub fn find(&self, path: &str) -> Option<&DataSource> {
-        let p = paths::normalize(path);
-        self.0.iter().copied().find(|s| s.files.contains_key(&p))
     }
 }

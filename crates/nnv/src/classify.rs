@@ -169,6 +169,7 @@ pub fn category(path: &str) -> &'static str {
 }
 
 /// Surface material classes used for lighting profiles.
+#[cfg_attr(not(test), allow(dead_code))]
 pub const MATERIAL_CLASSES: &[&str] = &[
     "metal", "wood", "stone", "concrete", "brick", "glass", "fabric", "leather", "skin", "plastic",
     "paper", "foliage", "ground", "rubber", "other",
@@ -456,6 +457,9 @@ mod tests {
 
     #[test]
     fn material_guess() {
+        for p in ["a/b/rustymetal_d.dds", "x/y/zzz.dds", "wood/plank.dds"] {
+            assert!(MATERIAL_CLASSES.contains(&material_class(p).0), "{p}");
+        }
         assert_eq!(
             material_class("textures/clutter/rustymetalbarrel01_d.dds").0,
             "metal"

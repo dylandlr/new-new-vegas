@@ -567,9 +567,11 @@ pub fn write_general(files: &[(String, Vec<u8>)], opts: WriteOptions) -> Result<
 /// 512x512 level of the texture's format (the default the `bsa` library uses
 /// for Archive2 parity). Cubemaps are stored as a single chunk.
 pub fn write_textures(files: &[(String, Vec<u8>)], opts: WriteOptions) -> Result<Vec<u8>> {
+    /// First mip, last mip, raw bytes, compressed bytes (when smaller).
+    type Chunk = (u16, u16, Vec<u8>, Option<Vec<u8>>);
     struct Prepared {
         hdr: TextureHeader,
-        chunks: Vec<(u16, u16, Vec<u8>, Option<Vec<u8>>)>,
+        chunks: Vec<Chunk>,
     }
     let mut prepared = Vec::with_capacity(files.len());
     for (path, bytes) in files {

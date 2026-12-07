@@ -262,7 +262,6 @@ fn inspect(source: &DataSource, f: &FileRef, opts: &Options) -> Asset {
             a.texture_role = Some(classify::texture_role(&f.path));
             match source
                 .read_prefix(f, 148)
-                .map_err(anyhow::Error::from)
                 .and_then(|b| Ok(dds::parse_header(&b)?))
             {
                 Ok(info) => {

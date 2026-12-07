@@ -567,11 +567,7 @@ pub fn run(
     // Diffuse maps used by more than one material with different _l/_r.
     let mut users: BTreeMap<String, BTreeSet<(String, String)>> = BTreeMap::new();
     for m in materials {
-        if let Ok(Material::Bgsm(b)) = src
-            .read(m)
-            .map_err(anyhow::Error::from)
-            .and_then(|b| Ok(Material::parse(&b)?))
-        {
+        if let Ok(Material::Bgsm(b)) = src.read(m).and_then(|b| Ok(Material::parse(&b)?)) {
             users
                 .entry(paths::under_root(&b.diffuse_texture, "textures"))
                 .or_default()
@@ -612,7 +608,6 @@ pub fn materials_of_meshes(src: &DataSource, meshes: &[String]) -> (Vec<String>,
     for m in meshes {
         match src
             .read(m)
-            .map_err(anyhow::Error::from)
             .and_then(|b| Ok(nnv_formats::nif::Nif::parse(&b)?))
         {
             Ok(n) => {

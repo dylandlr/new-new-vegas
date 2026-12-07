@@ -10,7 +10,7 @@
 
 use crate::classify::{self, Kind};
 use crate::vfs::DataSource;
-use nnv_formats::{esp, nif, paths};
+use nnv_formats::{esp, nif};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -323,6 +323,7 @@ impl Index {
     }
 
     /// True when nothing is indexed.
+    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.docs.is_empty()
     }
@@ -580,25 +581,25 @@ fn decide(
         } else {
             opts.accept
         };
-        if let Some(best) = candidates.get(label).and_then(|c| c.first()) {
-            if best.score >= threshold {
-                let d = if label == "fo4" {
-                    Decision::Fo4
-                } else if label == "fo76" {
-                    Decision::Fo76
-                } else if label.starts_with("fanmade") {
-                    Decision::Fanmade
-                } else {
-                    Decision::Fo4
-                };
-                return (
-                    d,
-                    format!(
-                        "{} scored {:.2} (threshold {:.2})",
-                        best.path, best.score, threshold
-                    ),
-                );
-            }
+        if let Some(best) = candidates.get(label).and_then(|c| c.first())
+            && best.score >= threshold
+        {
+            let d = if label == "fo4" {
+                Decision::Fo4
+            } else if label == "fo76" {
+                Decision::Fo76
+            } else if label.starts_with("fanmade") {
+                Decision::Fanmade
+            } else {
+                Decision::Fo4
+            };
+            return (
+                d,
+                format!(
+                    "{} scored {:.2} (threshold {:.2})",
+                    best.path, best.score, threshold
+                ),
+            );
         }
     }
     (
@@ -683,11 +684,6 @@ pub fn review_prompt(r: &MatchRow) -> serde_json::Value {
         "candidates": r.candidates,
         "question": "Which candidate, if any, depicts the same real-world object at a similar size and style? Answer with the candidate path or 'none', and one sentence why.",
     })
-}
-
-/// Canonicalize a user-supplied path for lookups.
-pub fn canon(p: &str) -> String {
-    paths::normalize(p)
 }
 
 #[cfg(test)]

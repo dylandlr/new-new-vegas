@@ -267,7 +267,8 @@ pub(crate) mod tests {
     /// zero because the reader does not use them. Returns the archive bytes.
     pub(crate) fn build_v104(files: &[(&str, &[u8], bool)], archive_flags: u32) -> Vec<u8> {
         // Group by folder, keeping order.
-        let mut folders: Vec<(String, Vec<(String, Vec<u8>, bool)>)> = Vec::new();
+        type Files = Vec<(String, Vec<u8>, bool)>;
+        let mut folders: Vec<(String, Files)> = Vec::new();
         for (path, data, compress) in files {
             let (dir, file) = path.rsplit_once('\\').unwrap();
             match folders.iter_mut().find(|(d, _)| d == dir) {

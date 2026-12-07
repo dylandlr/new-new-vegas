@@ -15,6 +15,8 @@ pub mod bsa;
 pub mod dds;
 pub mod error;
 pub mod esp;
+#[doc(hidden)]
+pub mod fixtures;
 pub mod nif;
 pub mod paths;
 pub mod reader;

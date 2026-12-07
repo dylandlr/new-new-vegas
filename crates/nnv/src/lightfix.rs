@@ -53,8 +53,14 @@ pub struct Fix {
 
 impl Fix {
     /// True when nothing would change.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn is_empty(&self) -> bool {
         *self == Fix::default()
+    }
+
+    /// True when the material file itself would change.
+    pub fn changes_material(&self) -> bool {
+        self.specular_mult.is_some() || self.smoothness.is_some() || self.envmap.is_some()
     }
 }
 
@@ -129,14 +135,15 @@ pub fn assess(
         ));
         a.fix.diffuse_scale = Some(target / l);
     }
-    if cp.envmap_fraction >= 0.5 && !m.base.environment_mapping {
-        if let Some((cube, _)) = cp.envmaps.first() {
-            a.findings.push(format!(
-                "envmap_off:{:.0}% of FO4 {class} materials use one",
-                cp.envmap_fraction * 100.0
-            ));
-            a.fix.envmap = Some(cube.clone());
-        }
+    if cp.envmap_fraction >= 0.5
+        && !m.base.environment_mapping
+        && let Some((cube, _)) = cp.envmaps.first()
+    {
+        a.findings.push(format!(
+            "envmap_off:{:.0}% of FO4 {class} materials use one",
+            cp.envmap_fraction * 100.0
+        ));
+        a.fix.envmap = Some(cube.clone());
     }
     a
 }

@@ -210,8 +210,30 @@ fn check_materials(src: &DataSource, paths: &[&String]) -> (Check, Check) {
                     } else {
                         "bgem"
                     };
-                    parse.note(format!("{kind} v{}", m.version()));
-                    if m.to_bytes() == b {
+                    let json = nnv_formats::material_json::is_json(&b);
+                    parse.note(if json {
+                        format!("{kind} JSON")
+                    } else {
+                        format!("{kind} v{}", m.version())
+                    });
+                    // Lighting switches worth comparing between games.
+                    if let Material::Bgsm(s) = &m {
+                        if !s.receive_shadows {
+                            parse.note("bgsm: receives no shadows");
+                        }
+                        if !s.specular_enabled || s.specular_mult == 0.0 {
+                            parse.note("bgsm: specular off");
+                        }
+                    }
+                    // JSON round trips through our JSON writer: same material back.
+                    let same = if json {
+                        nnv_formats::material_json::write(&m)
+                            .and_then(|t| Material::parse(&t))
+                            .is_ok_and(|again| again == m)
+                    } else {
+                        m.to_bytes() == b
+                    };
+                    if same {
                         trip.ok();
                     } else {
                         trip.bad(format!("{p} (v{})", m.version()));

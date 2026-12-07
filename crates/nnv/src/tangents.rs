@@ -31,7 +31,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             max_angle: 45.0,
-            max_share: 0.05,
+            max_share: 0.2,
             add_missing: false,
         }
     }
@@ -277,7 +277,7 @@ fn check(shape: &mut TriShape, opts: &Options, rep: &mut ShapeReport) -> Result<
         let (t, b) = stored(shape, v);
         if len(t) < 0.5 || len(b) < 0.5 {
             rep.degenerate += 1;
-        } else if angle_deg(t, *ft) > limit || angle_deg(b, *fb) > limit {
+        } else if angle_deg(b, *fb) > limit || !tangent_fits(t, *ft, *fb, v.normal, limit) {
             rep.off += 1;
         }
     }
@@ -290,6 +290,23 @@ fn check(shape: &mut TriShape, opts: &Options, rep: &mut ShapeReport) -> Result<
     write_frames(shape, &frames, true);
     rep.result = "fixed".into();
     Ok(true)
+}
+
+/// Whether a stored tangent agrees with the UVs. Two forms pass: along +V
+/// (what `write_frames` stores), or square to the normal and the +U
+/// bitangent on +V's side. Bethesda's own meshes use the second: on 233 of
+/// their meshes the bitangent sits within 0.7 degrees of +U for 90% of
+/// shapes, while the tangent leans up to 70 degrees off +V where the UVs
+/// are sheared, which is the shear angle itself.
+fn tangent_fits(t: [f32; 3], ft: [f32; 3], fb: [f32; 3], normal: [f32; 3], limit: f32) -> bool {
+    if angle_deg(t, ft) <= limit {
+        return true;
+    }
+    let mut square = norm(cross(norm(normal), fb));
+    if dot(square, ft) < 0.0 {
+        square = scale(square, -1.0);
+    }
+    len(square) > 0.5 && angle_deg(t, square) <= limit
 }
 
 /// Write `frames` into the shape. Where a vertex has none, keep its stored
@@ -440,6 +457,30 @@ mod tests {
         assert_eq!(rep[0].result, "ok");
         assert!(!rep[0].changed);
         assert_eq!(nif.to_bytes(), before);
+    }
+
+    /// Sheared UVs: the tangent square to the bitangent, as Bethesda stores
+    /// it, is 56 degrees off +V and still passes; one along -V does not.
+    #[test]
+    fn sheared_uvs_accept_a_tangent_square_to_the_bitangent() {
+        let nif = Nif::parse(&quad()).unwrap();
+        let mut s = geometry::parse(&nif, 1).unwrap();
+        for v in &mut s.vertices {
+            v.position[0] += 1.5 * v.position[1];
+        }
+        let n = s.vertices.len();
+        let square = vec![Some(([0.0, 1.0, 0.0], [1.0, 0.0, 0.0])); n];
+        write_frames(&mut s, &square, false);
+        let ft = uv_frames(&s)[0].unwrap().0;
+        assert!(angle_deg(ft, [0.0, 1.0, 0.0]) > 50.0, "{ft:?}");
+        let mut rep = ShapeReport::default();
+        assert_eq!(check(&mut s, &Options::default(), &mut rep), Ok(false));
+        assert_eq!((rep.result.as_str(), rep.off), ("ok", 0));
+        let flipped = vec![Some(([0.0, -1.0, 0.0], [1.0, 0.0, 0.0])); n];
+        write_frames(&mut s, &flipped, false);
+        let mut rep = ShapeReport::default();
+        assert_eq!(check(&mut s, &Options::default(), &mut rep), Ok(true));
+        assert_eq!(rep.off, n);
     }
 
     /// Largest and median angle between two shapes' frames, and the share

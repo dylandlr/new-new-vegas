@@ -11,5 +11,6 @@ bcdec_rs = "0.2.1"
 flate2 = "1.1.11"
 lz4_flex = "0.14.2"
 serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
 texpresso = "2.0.2"
 thiserror = "2.0.21"

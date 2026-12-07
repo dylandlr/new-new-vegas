@@ -24,11 +24,11 @@ This repository contains code only, never game files.
 | `nnv match` | Proposes a FO4, FO76 or fan-made replacement for every mesh, in the order above, and flags NCR, Legion, Strip and securitron assets with the fan-made mods to check. Writes a review table. |
 | `nnv review` | Merges a language model's answers to the review questions into the review table, refusing any answer that is not one of the asset's candidates. |
 | `nnv convert76` | Converts Fallout 76 materials and textures to Fallout 4 (BGSM v20-22 to v2; `_l` + `_r` to `_s`; metal diffuse darkened) and corrects their lighting against the profile. |
-| `nnv lightfix` | Checks FO4-format materials (Fallout 34 output, ported assets) against the profile and writes fixed copies. With `--meshes`, does the same for meshes whose shaders carry their own lighting values instead of a `.bgsm`, and patches those values in the mesh. |
+| `nnv lightfix` | Checks FO4-format materials (Fallout 34 output, ported assets) against the profile and writes fixed copies. With `--meshes`, does the same for meshes whose shaders carry their own lighting values instead of a `.bgsm`, and patches those values in the mesh. Turns shadow receiving back on where most FO4 materials of the same kind have it (every Fallout 34 material has it off); re-run `nnv profile` first, since older profiles lack that number. |
 | `nnv nif retarget` | Points converted meshes at the converted materials and textures. |
 | `nnv upscale` | Enlarges low-resolution textures: an AI upscaler you supply (such as Real-ESRGAN) for colour maps, bicubic plus renormalizing for normal maps, bicubic for other data maps. |
 | `nnv subdivide` | Adds polygons to meshes that got no replacement: rounds curved surfaces and rims, leaves flat faces and boxy shapes alone. |
-| `nnv tangents` | Rebuilds broken tangent frames (missing, zero, swapped or flipped), the usual cause of wrong normal-map lighting on converted meshes. Leaves good ones alone. |
+| `nnv tangents` | Rebuilds broken tangent frames (missing, zero, swapped or flipped), the usual cause of wrong normal-map lighting on converted meshes. Leaves good ones alone. Fallout 34's bitangents are mostly wrong, so expect it to rebuild most of its shapes. |
 | `nnv testcell` | Writes `NNVTestCell.esp`: one interior cell with even lighting where every changed mesh stands next to Fallout 34's original, for checking in game. |
 | `nnv apply` | Writes the replacements you accepted in the review table into the override mod, at the Fallout 34 paths they replace. Skips skinned meshes unless asked. Gives a replacement without collision the original's, when the sizes match. |
 | `nnv ba2`, `nnv bsa` | List, extract and (BA2 only) pack archives. |
@@ -86,11 +86,16 @@ Not verified yet (needs your game files; `nnv selftest` checks most of it):
   same holds for skinned, segmented meshes (`--include-skinned`): two real
   FO4 helmets come out rounder in an offline render, with segment ranges
   and bone weights that check out, but nobody has worn one in game.
-- Whether Fallout 34's meshes have broken tangents at all, and how fixed
-  ones look in game. `nnv selftest` now also counts, per game, how many
-  shapes `nnv tangents` would rebuild; on Bethesda's own FO4 meshes that
-  should be close to none, which checks the convention on thousands of
-  meshes instead of 6.
+- How rebuilt tangents look in game. Measured on 300 Fallout 34 meshes:
+  their tangents are right, but the bitangent is typically 45 to 55
+  degrees off (the median per shape is 55), so `nnv tangents` rebuilds
+  1,201 of their 1,302 shapes. On 233 of Bethesda's own FO4 meshes it
+  rebuilds 42 of 768 with the earlier rule; the rule below was loosened
+  for what those showed, and the new count is not measured yet.
+- Fallout 34 saves 47,516 of its 47,553 materials as JSON text. nnv reads
+  them (the 8 real ones tried all parse) and keeps them JSON when it
+  rewrites one. Fallout 4's executable holds the same key names, so the
+  game very likely reads them; not seen in game.
 - The test cell plugin has not been loaded by the game, the Creation Kit
   or xEdit. Its header is byte for byte the one the Creation Kit writes
   (checked against a real FO4 plugin), its cell group nesting and block
@@ -310,10 +315,11 @@ tangent and bitangent, and converters often leave those missing, zero,
 swapped or mirrored, which shows as shading that is too dark, too bright
 or lit from the wrong side. For every shape with UVs and normals it works
 out the frame the UVs imply and compares it with the stored one. A shape is
-rebuilt only when more than `--max-share` (5%) of its vertices are more than
-`--max-angle` (45 degrees) off or have a zero-length frame; artist-made
-frames on game meshes differ from the UV ones by 1 to 3 degrees, so they
-pass. Shapes without tangent data are reported, and get them with
+rebuilt only when more than `--max-share` (20%) of its vertices are more than
+`--max-angle` (45 degrees) off or have a zero-length frame. The bitangent
+must follow +U. The tangent may follow +V, or be square to the normal and
+bitangent: Bethesda's meshes do the latter, so where UVs are sheared their
+tangent leans off +V by the shear angle (up to 70 degrees measured). Shapes without tangent data are reported, and get them with
 `--add-missing` (the vertex layout this writes matches all 6 real FO4
 shapes checked). Where a vertex's UVs collapse to a point or a line, the
 texture there is a smear and its frame is borrowed from its neighbours.

@@ -79,6 +79,10 @@ pub struct ClassProfile {
     pub envmap_fraction: f32,
     /// Most used cubemaps (path relative to `textures\`), with counts.
     pub envmaps: Vec<(String, usize)>,
+    /// Fraction of materials that receive shadows (absent in profiles made
+    /// before it was measured).
+    #[serde(default)]
+    pub receive_shadows_fraction: Option<f32>,
 }
 
 /// A reference profile.
@@ -221,6 +225,7 @@ struct Sample {
     m: Measured,
     specular_mult: f32,
     smoothness: f32,
+    receive_shadows: bool,
     envmap: Option<String>,
 }
 
@@ -259,6 +264,7 @@ pub fn build(source: &DataSource, opts: &ProfileOptions) -> Profile {
                 m: measure(&m, d.as_ref(), s.as_ref()),
                 specular_mult: m.specular_mult,
                 smoothness: m.smoothness,
+                receive_shadows: m.receive_shadows,
                 envmap: m
                     .base
                     .environment_mapping
@@ -298,6 +304,10 @@ pub fn build(source: &DataSource, opts: &ProfileOptions) -> Profile {
                     smoothness: col(&|s| Some(s.smoothness)),
                     envmap_fraction: with_env as f32 / list.len().max(1) as f32,
                     envmaps,
+                    receive_shadows_fraction: Some(
+                        list.iter().filter(|s| s.receive_shadows).count() as f32
+                            / list.len().max(1) as f32,
+                    ),
                 },
             )
         })

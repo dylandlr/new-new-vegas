@@ -881,7 +881,13 @@ pub enum Material {
 impl Material {
     /// Parse a material file. Trailing bytes after the last known field are an error,
     /// since they mean the version gates above are wrong for this file.
+    ///
+    /// JSON text (what Fallout 34 writes) is read too, as a version 2
+    /// material: see [`crate::material_json`].
     pub fn parse(bytes: &[u8]) -> Result<Material> {
+        if crate::material_json::is_json(bytes) {
+            return crate::material_json::parse(bytes);
+        }
         let mut r = Reader::new(bytes);
         let sig = r.u32()?;
         if sig != SIG_BGSM && sig != SIG_BGEM {
@@ -922,6 +928,17 @@ impl Material {
             }
         }
         w.into_inner()
+    }
+
+    /// Serialize in the same form as `original`: JSON text when it was JSON,
+    /// binary otherwise. Tools that rewrite an existing material use this so
+    /// the game treats the new file the way it treated the old one.
+    pub fn to_bytes_like(&self, original: &[u8]) -> Result<Vec<u8>> {
+        if crate::material_json::is_json(original) {
+            crate::material_json::write(self)
+        } else {
+            Ok(self.to_bytes())
+        }
     }
 
     /// File version.

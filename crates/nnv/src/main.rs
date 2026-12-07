@@ -2,7 +2,9 @@
 
 mod classify;
 mod inventory;
+mod lightfix;
 mod matcher;
+mod profile;
 #[cfg(test)]
 mod testutil;
 mod vfs;

@@ -11,6 +11,8 @@
 //!   material's `specular_mult` into the FO4 class band.
 //! - `_s` green = smoothness x material smoothness, either unchanged
 //!   (default) or through a GGX-to-Phong curve (`--gloss-curve ggx`).
+//! - With `--calibration` (from `nnv calibrate76`), both channels come from
+//!   tables fitted on assets Fallout 4 and Fallout 76 both ship instead.
 //! - Diffuse x (1 - F0 luminance), in linear light. Fallout 76 lerps diffuse
 //!   toward the reflection by Fresnel(F0), so metal albedo barely shows there;
 //!   kept at full strength under FO4's model, metals glow like plastic.
@@ -60,6 +62,9 @@ pub struct ConvertOptions {
     pub metal_f0: f32,
     /// Lighting correction against a FO4 profile, when given.
     pub fix: FixOptions,
+    /// Tables fitted by `nnv calibrate76` on assets both games ship. When
+    /// set, they replace `spec_from_f0` and the gloss curve.
+    pub calibration: Option<std::sync::Arc<crate::calibrate76::Calibration>>,
 }
 
 impl Default for ConvertOptions {
@@ -70,6 +75,7 @@ impl Default for ConvertOptions {
             ao_strength: 0.0,
             metal_f0: 0.2,
             fix: FixOptions::default(),
+            calibration: None,
         }
     }
 }
@@ -153,9 +159,15 @@ pub fn convert_textures(
             }
         }
         let s = l.as_ref().map_or(1.0, |l| l.get(x, y)[0] as f32 / 255.0) * smoothness_scale;
-        let g = gloss_from_smoothness(s, opts.gloss_curve);
+        let cal = opts.calibration.as_deref();
+        let g = cal
+            .and_then(|c| c.gloss.at(s.clamp(0.0, 1.0)))
+            .unwrap_or_else(|| gloss_from_smoothness(s, opts.gloss_curve));
+        let sp = cal
+            .and_then(|c| c.spec.at(fl))
+            .unwrap_or_else(|| spec_from_f0(fl));
         let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
-        [q(spec_from_f0(fl)), q(g), 0, 255]
+        [q(sp), q(g), 0, 255]
     });
     let metal_fraction = metal as f32 / (w as u64 * h as u64).max(1) as f32;
     let spec_color = if metal_fraction >= 0.05 {
@@ -787,6 +799,40 @@ mod tests {
         let p = root.join(rel);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, bytes).unwrap();
+    }
+
+    #[test]
+    fn calibration_tables_replace_the_formulas() {
+        use crate::calibrate76::{Calibration, Table};
+        let l = Image::from_fn(4, 1, |x, _| [(x * 80) as u8, 255, 0, 255]);
+        let cal = Calibration {
+            gloss: Table {
+                x: vec![0.0, 1.0],
+                y: vec![0.0, 0.6],
+                n: vec![100, 100],
+            },
+            spec: Table {
+                x: vec![0.0, 1.0],
+                y: vec![0.5, 0.5],
+                n: vec![100, 100],
+            },
+            ..Default::default()
+        };
+        let opts = ConvertOptions {
+            calibration: Some(std::sync::Arc::new(cal)),
+            ..Default::default()
+        };
+        let t = convert_textures(None, Some(&l), None, 1.0, &opts);
+        for x in 0..4 {
+            let p = t.smooth_spec.get(x, 0);
+            assert_eq!(p[0], 128, "spec from the table");
+            let want = (x as f32 * 80.0 / 255.0 * 0.6 * 255.0).round() as i32;
+            assert!((p[1] as i32 - want).abs() <= 1, "{p:?} want {want}");
+        }
+        // Without it, the formulas.
+        let t = convert_textures(None, Some(&l), None, 1.0, &ConvertOptions::default());
+        assert_eq!(t.smooth_spec.get(3, 0)[1], 240);
+        assert_eq!(t.smooth_spec.get(3, 0)[0], 51);
     }
 
     #[test]

@@ -24,6 +24,7 @@ This repository contains code only, never game files.
 | `nnv match` | Proposes a FO4, FO76 or fan-made replacement for every mesh, in the order above, and flags NCR, Legion, Strip and securitron assets with the fan-made mods to check. A FO76 pick whose path Fallout 4 also has (FO76 reuses many FO4 meshes) becomes a FO4 match. Writes a review table. |
 | `nnv review` | Merges a language model's answers to the review questions into the review table, refusing any answer that is not one of the asset's candidates. |
 | `nnv convert76` | Converts Fallout 76 materials and textures to Fallout 4 (BGSM v20-22 to v2; `_l` + `_r` to `_s`; metal diffuse darkened) and corrects their lighting against the profile. |
+| `nnv calibrate76` | Fits convert76's `_s` mapping (FO76 F0 to FO4 specular, FO76 smoothness to FO4 gloss) on materials both games ship under the same path, texel by texel. Pairs whose textures don't line up are reported and left out. Writes a table file for `convert76 --calibration`. |
 | `nnv lightfix` | Checks FO4-format materials (Fallout 34 output, ported assets) against the profile and writes fixed copies. With `--meshes`, does the same for meshes whose shaders carry their own lighting values instead of a `.bgsm`, and patches those values in the mesh. Turns the material's receive-shadows flag on where most FO4 materials of the same kind have it on. On your PC no sampled FO4, FO76 or Fallout 34 `.bgsm` has it on, so in practice this changes nothing. |
 | `nnv nif retarget` | Points converted meshes at the converted materials and textures. |
 | `nnv upscale` | Enlarges low-resolution textures: an AI upscaler you supply (such as Real-ESRGAN) for colour maps, bicubic plus renormalizing for normal maps, bicubic for other data maps. |
@@ -221,8 +222,12 @@ $work = "D:\nnv-work"
 # materials share a texture but would change it differently (other _l/_r,
 # smoothness or lighting fix), each gets its own copy, named after the
 # material path (barrel_d.dds -> barrel_<folder>_<material>_d.dds).
+#
+# First (once), fit its specular and gloss on the materials Fallout 4 and
+# Fallout 76 both ship under the same path (FO76 reused many FO4 assets):
+.\nnv.exe calibrate76 --fo4 $fo4 --fo76 $fo76 --out "$work\calibration76.json"
 .\nnv.exe convert76 --fo76 $fo76 --meshes "$work\match\matches-reviewed.csv" `
-  --profile "$work\fo4-profile.json" --out "$work\mod"
+  --profile "$work\fo4-profile.json" --calibration "$work\calibration76.json" --out "$work\mod"
 
 # Copy the FO76 meshes the review picked out of the FO76 archives, convert
 # them to FO4 format with Mesh Converter (its CLI, from its README):

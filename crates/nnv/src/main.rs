@@ -4,6 +4,7 @@
 //! and writes only into the output folder it is given.
 
 mod apply;
+mod calibrate76;
 mod classify;
 mod convert76;
 mod inventory;
@@ -83,6 +84,8 @@ enum Cmd {
     Match(MatchArgs),
     /// Convert Fallout 76 materials and textures to Fallout 4.
     Convert76(Convert76Args),
+    /// Fit convert76's specular and gloss on materials both FO4 and FO76 ship.
+    Calibrate76(Calibrate76Args),
     /// Check (and optionally fix) FO4-format materials against the profile.
     Lightfix(LightfixArgs),
     /// Write the replacements accepted in a reviewed matches.csv into the
@@ -470,6 +473,29 @@ struct Convert76Args {
     bake_ao: f32,
     #[arg(long, default_value = "NNV76")]
     prefix: String,
+    /// Specular and gloss tables from `nnv calibrate76` (replaces the
+    /// built-in F0 and gloss formulas).
+    #[arg(long)]
+    calibration: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct Calibrate76Args {
+    /// Fallout 4 Data folder (archives only are read).
+    #[arg(long)]
+    fo4: PathBuf,
+    /// Fallout 76 Data folder.
+    #[arg(long)]
+    fo76: PathBuf,
+    /// Output JSON for convert76 --calibration.
+    #[arg(long, default_value = "calibration76.json")]
+    out: PathBuf,
+    /// Correlation a pair's texels need to feed the fit.
+    #[arg(long, default_value_t = 0.3)]
+    min_corr: f32,
+    /// Stop after this many shared materials.
+    #[arg(long, default_value_t = usize::MAX)]
+    limit: usize,
 }
 
 #[derive(Args)]
@@ -558,6 +584,7 @@ fn main() -> Result<()> {
         Cmd::Profile(a) => profile_cmd(a),
         Cmd::Match(a) => match_cmd(a),
         Cmd::Convert76(a) => convert76_cmd(a),
+        Cmd::Calibrate76(a) => calibrate76_cmd(a),
         Cmd::Lightfix(a) => lightfix_cmd(a),
         Cmd::Selftest(a) => selftest_cmd(a),
         Cmd::Apply(a) => apply_cmd(a),
@@ -1116,6 +1143,18 @@ fn convert76_cmd(a: Convert76Args) -> Result<()> {
             Curve::Ggx => convert76::GlossCurve::GgxToPhong,
         },
         ao_strength: a.bake_ao,
+        calibration: a
+            .calibration
+            .as_deref()
+            .map(|p| -> Result<_> {
+                let c: calibrate76::Calibration = serde_json::from_slice(&std::fs::read(p)?)
+                    .with_context(|| format!("reading {}", p.display()))?;
+                if c.gloss.x.is_empty() && c.spec.x.is_empty() {
+                    bail!("{} has empty tables", p.display());
+                }
+                Ok(std::sync::Arc::new(c))
+            })
+            .transpose()?,
         ..Default::default()
     };
     let rows = convert76::run(&src, &materials, &a.out, prof.as_ref(), &opts);
@@ -1134,6 +1173,31 @@ fn convert76_cmd(a: Convert76Args) -> Result<()> {
         "{} converted, {failed} failed; report in convert76-report.jsonl",
         rows.len() - failed
     );
+    Ok(())
+}
+
+fn calibrate76_cmd(a: Calibrate76Args) -> Result<()> {
+    let fo4 = open_source(&a.fo4, None, "fo4", true)?;
+    let fo76 = open_source(&a.fo76, None, "fo76", true)?;
+    let c = calibrate76::run(&fo4, &fo76, a.min_corr, a.limit);
+    std::fs::write(&a.out, serde_json::to_vec_pretty(&c)?)?;
+    eprintln!(
+        "{} materials in both games, {} used; classes used: {:?}",
+        c.pairs_found,
+        c.pairs_used,
+        calibrate76::class_counts(&c)
+    );
+    let show = |name: &str, t: &calibrate76::Table| {
+        let pts: Vec<String> =
+            t.x.iter()
+                .zip(&t.y)
+                .map(|(x, y)| format!("{x:.3}->{y:.3}"))
+                .collect();
+        eprintln!("{name}: {}", pts.join(" "));
+    };
+    show("gloss (fo76 smoothness -> fo4 gloss)", &c.gloss);
+    show("spec (fo76 F0 -> fo4 specular)", &c.spec);
+    eprintln!("wrote {}", a.out.display());
     Ok(())
 }
 

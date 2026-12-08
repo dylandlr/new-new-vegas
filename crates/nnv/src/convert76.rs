@@ -152,12 +152,14 @@ pub struct Textures {
 }
 
 /// Build FO4 maps from FO76 ones. `smoothness_scale` is the FO76 material's
-/// smoothness scalar, baked into the map.
+/// smoothness scalar, baked into the map. `class` picks a class calibration
+/// table when there is one.
 pub fn convert_textures(
     diffuse: Option<&Image>,
     lighting: Option<&Image>,
     reflect: Option<&Image>,
     smoothness_scale: f32,
+    class: &str,
     opts: &ConvertOptions,
 ) -> Textures {
     let (w, h) = lighting
@@ -180,10 +182,10 @@ pub fn convert_textures(
         let s = l.as_ref().map_or(1.0, |l| l.get(x, y)[0] as f32 / 255.0) * smoothness_scale;
         let cal = opts.calibration.as_deref();
         let g = cal
-            .and_then(|c| c.gloss.at(s.clamp(0.0, 1.0)))
+            .and_then(|c| c.gloss_for(class, s.clamp(0.0, 1.0)))
             .unwrap_or_else(|| gloss_from_smoothness(s, opts.gloss_curve));
         let sp = cal
-            .and_then(|c| c.spec.at(fl))
+            .and_then(|c| c.spec_for(class, fl))
             .unwrap_or_else(|| spec_from_f0(fl));
         let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         [q(sp), q(g), 0, 255]
@@ -583,6 +585,7 @@ fn convert_one(
                 l_img.as_ref(),
                 r_img.as_ref(),
                 m.smoothness,
+                &row.class,
                 opts,
             );
             row.metal_fraction = tex.metal_fraction;
@@ -844,7 +847,7 @@ mod tests {
             calibration: Some(std::sync::Arc::new(cal)),
             ..Default::default()
         };
-        let t = convert_textures(None, Some(&l), None, 1.0, &opts);
+        let t = convert_textures(None, Some(&l), None, 1.0, "metal", &opts);
         for x in 0..4 {
             let p = t.smooth_spec.get(x, 0);
             assert_eq!(p[0], 128, "spec from the table");
@@ -852,7 +855,14 @@ mod tests {
             assert!((p[1] as i32 - want).abs() <= 1, "{p:?} want {want}");
         }
         // Without it, the formulas.
-        let t = convert_textures(None, Some(&l), None, 1.0, &ConvertOptions::default());
+        let t = convert_textures(
+            None,
+            Some(&l),
+            None,
+            1.0,
+            "metal",
+            &ConvertOptions::default(),
+        );
         assert_eq!(t.smooth_spec.get(3, 0)[1], 240);
         assert_eq!(t.smooth_spec.get(3, 0)[0], 51);
     }

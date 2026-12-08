@@ -79,8 +79,67 @@ pub struct Calibration {
     pub pairs_found: usize,
     /// Pairs whose texels went into the fit.
     pub pairs_used: usize,
+    /// FO4 specular for FO76 smoothness, on non-metal texels (F0 below
+    /// `METAL_F0`). Dielectric F0 is nearly constant (0.04), so it says
+    /// nothing about where FO4 put its specular detail; FO76 smoothness
+    /// does (on the shared crate, FO4's spec map correlates 0.995 with it).
+    #[serde(default)]
+    pub spec_dielectric: Table,
+    /// Held-out check of the fit (2-fold by material folder).
+    #[serde(default)]
+    pub eval: Option<Eval>,
     /// Per-pair rows.
     pub pairs: Vec<PairReport>,
+}
+
+/// F0 luminance at and above which a texel counts as metal (convert76's
+/// default too).
+pub const METAL_F0: f32 = 0.2;
+
+/// How well one predictor does on held-out materials.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Score {
+    /// Held-out materials scored.
+    pub n: usize,
+    /// Median over materials of |median prediction - median FO4 value|:
+    /// whether the overall level is right.
+    pub median_abs_err: f32,
+    /// Mean of (median prediction - median FO4 value).
+    pub bias: f32,
+    /// Median over materials of the texel correlation between prediction
+    /// and FO4's map (materials where both vary): whether the detail sits
+    /// where FO4 has it.
+    pub median_corr: Option<f32>,
+    /// Materials with a correlation.
+    pub n_corr: usize,
+}
+
+/// Held-out scores.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Eval {
+    /// Gloss = smoothness (convert76 without calibration).
+    pub gloss_formula: Score,
+    /// The gloss table.
+    pub gloss_table: Score,
+    /// Spec = sqrt(F0) (convert76 without calibration).
+    pub spec_formula: Score,
+    /// The F0 table alone.
+    pub spec_f0_table: Score,
+    /// F0 table on metal texels, smoothness table on the rest.
+    pub spec_tables: Score,
+}
+
+impl Calibration {
+    /// FO4 specular for one texel: the smoothness table on non-metal texels
+    /// when there is one, else the F0 table.
+    pub fn spec_at(&self, f0: f32, smoothness: f32) -> Option<f32> {
+        if f0 < METAL_F0
+            && let Some(v) = self.spec_dielectric.at(smoothness)
+        {
+            return Some(v);
+        }
+        self.spec.at(f0)
+    }
 }
 
 /// One material pair.
@@ -90,6 +149,11 @@ pub struct PairReport {
     pub material: String,
     /// Material class (classify::material_class).
     pub class: String,
+    /// Group of materials with the same maps and scalars (near-duplicates).
+    pub group: u32,
+    /// What makes the group: the texture paths and scalars.
+    #[serde(skip)]
+    pub texture_key: String,
     /// FO4 specular_mult and smoothness.
     pub fo4_spec_mult: f32,
     /// FO4 smoothness scalar.
@@ -127,9 +191,13 @@ pub struct PairReport {
 pub struct Samples {
     /// (FO76 smoothness, FO4 gloss).
     pub gloss: Vec<(f32, f32)>,
-    /// (FO76 F0 luminance, FO4 specular).
+    /// (FO76 F0 luminance, FO4 specular), same texel order as `gloss`.
     pub spec: Vec<(f32, f32)>,
 }
+
+/// Every eighth texel of a pair, for the held-out check:
+/// [FO76 smoothness, FO76 F0, FO4 gloss, FO4 spec].
+type Texels = Vec<[f32; 4]>;
 
 fn lum(p: [u8; 4], srgb: bool) -> f32 {
     let c = |v: u8| {
@@ -208,11 +276,21 @@ pub fn sample_pair(
 /// crowds near 0.04), made non-decreasing.
 /// Points are (x, y, material id).
 pub fn fit(points: &[(f32, f32, u32)], sqrt_scale: bool, min_materials: usize) -> Table {
+    fit_where(points, sqrt_scale, min_materials, |_| true)
+}
+
+/// `fit` over the points whose material id passes `keep`.
+pub fn fit_where(
+    points: &[(f32, f32, u32)],
+    sqrt_scale: bool,
+    min_materials: usize,
+    keep: impl Fn(u32) -> bool,
+) -> Table {
     let key = |x: f32| if sqrt_scale { x.max(0.0).sqrt() } else { x };
     let mut bins: Vec<Vec<f32>> = vec![Vec::new(); BINS];
     let mut xs: Vec<Vec<f32>> = vec![Vec::new(); BINS];
     let mut mats: Vec<std::collections::BTreeSet<u32>> = vec![Default::default(); BINS];
-    for &(x, y, m) in points {
+    for &(x, y, m) in points.iter().filter(|p| keep(p.2)) {
         let b = ((key(x) * BINS as f32) as usize).min(BINS - 1);
         bins[b].push(y);
         xs[b].push(x);
@@ -315,6 +393,15 @@ pub fn run(
                 ));
                 return Some((rep, Samples::default()));
             }
+            rep.texture_key = format!(
+                "{}|{}|{}|{}|{}|{}",
+                m76.lighting_texture.to_ascii_lowercase(),
+                m76.specular_texture.to_ascii_lowercase(),
+                m4.smooth_spec_texture.to_ascii_lowercase(),
+                m76.smoothness,
+                m4.specular_mult,
+                m4.smoothness
+            );
             let l = tex(fo76, &m76.lighting_texture);
             let r = tex_f0(fo76, &m76.specular_texture);
             // A map the material names but the archives lack would read as
@@ -327,8 +414,10 @@ pub fn run(
                 rep.notes.push("spec: fo76 _r missing".into());
             }
             if !m4.specular_enabled {
-                // A choice to have no specular, not a mapping from F0.
-                rep.notes.push("spec: fo4 specular disabled".into());
+                // A choice to have no specular; its gloss is then a default,
+                // not authored, so the whole pair stays out.
+                rep.skipped = Some("fo4 specular disabled".into());
+                return Some((rep, Samples::default()));
             }
             let s = tex(fo4, &m4.smooth_spec_texture);
             if s.is_none() && !m4.smooth_spec_texture.trim().is_empty() {
@@ -360,13 +449,24 @@ pub fn run(
         .collect();
     let mut gloss = Vec::new();
     let mut spec = Vec::new();
+    let mut spec_d = Vec::new();
     let mut used = 0;
     let mut pairs = Vec::new();
-    for (id, (mut rep, smp)) in results.into_iter().enumerate() {
-        let id = id as u32;
+    let mut held: Vec<(usize, Texels)> = Vec::new();
+    // Near-duplicate materials (the same maps and scalars under several
+    // names) count once in a bin, and share a fold in the check.
+    let mut groups: BTreeMap<String, u32> = BTreeMap::new();
+    for (mut rep, smp) in results {
+        let key = rep.texture_key.clone();
+        let n = groups.len() as u32;
+        let id = *groups.entry(key).or_insert(n);
         if rep.skipped.is_none() {
             let g_ok = rep.gloss_corr.is_some_and(|c| c >= min_corr);
             let s_ok = rep.spec_corr.is_some_and(|c| c >= min_corr);
+            // A clearly negative correlation means the layouts disagree,
+            // even when one side is nearly uniform.
+            let g_neg = rep.gloss_corr.is_some_and(|c| c < 0.0);
+            let s_neg = rep.spec_corr.is_some_and(|c| c < 0.0);
             // A side that is uniform has no correlation, yet the pair still
             // says what level the other side's values land on (FO4 often
             // pairs a flat gloss map with a scalar). Layout can't be wrong
@@ -381,6 +481,12 @@ pub fn run(
                 };
                 span(|p| p.0) < 0.02 || span(|p| p.1) < 0.02
             };
+            if g_neg {
+                rep.notes.push("gloss: texels correlate negatively".into());
+            }
+            if s_neg {
+                rep.notes.push("spec: texels correlate negatively".into());
+            }
             let vetoed = |q: &str| rep.notes.iter().any(|n| n.starts_with(q));
             let g_use = (g_ok || flat(&smp.gloss)) && !vetoed("gloss:");
             let s_use = (s_ok || flat(&smp.spec)) && !vetoed("spec:");
@@ -391,24 +497,146 @@ pub fn run(
             }
             if s_use {
                 spec.extend(smp.spec.iter().map(|&(x, y)| (x, y, id)));
+                spec_d.extend(
+                    smp.gloss
+                        .iter()
+                        .zip(&smp.spec)
+                        .filter(|(_, s)| s.0 < METAL_F0)
+                        .map(|(g, s)| (g.0, s.1, id)),
+                );
+            }
+            if g_use || s_use {
+                let t: Texels = smp
+                    .gloss
+                    .iter()
+                    .zip(&smp.spec)
+                    .step_by(8)
+                    .map(|(g, s)| [g.0, s.0, g.1, s.1])
+                    .collect();
+                held.push((pairs.len(), t));
             }
             if g_use || s_use {
                 used += 1;
             } else if rep.notes.is_empty() {
-                rep.skipped = Some("texels don't correlate (different layout?)".into());
+                rep.skipped = Some("texels don't line up (weak or negative correlation)".into());
             } else {
                 rep.skipped = Some(rep.notes.join("; "));
             }
         }
+        rep.group = id;
         pairs.push(rep);
     }
+    let eval = Some(evaluate(
+        &pairs,
+        &held,
+        &gloss,
+        &spec,
+        &spec_d,
+        min_materials,
+    ));
     pairs.sort_by(|a, b| a.material.cmp(&b.material));
     Calibration {
         gloss: fit(&gloss, false, min_materials),
         spec: fit(&spec, true, min_materials),
+        spec_dielectric: fit(&spec_d, false, min_materials),
         pairs_found: both.len(),
         pairs_used: used,
+        eval,
         pairs,
+    }
+}
+
+/// Fold of a material: by its folder, so siblings (logiclabel01/02/...)
+/// are never split between training and scoring.
+fn fold_of(material: &str) -> u32 {
+    let dir = material.rsplit_once('/').map_or("", |(d, _)| d);
+    // FNV-1a; any stable hash does.
+    let h = dir.bytes().fold(0x811c9dc5u32, |h, b| {
+        (h ^ b as u32).wrapping_mul(0x0100_0193)
+    });
+    h % 2
+}
+
+fn pearson_iter(v: impl Iterator<Item = (f32, f32)>) -> Option<f32> {
+    pearson(&v.collect::<Vec<_>>())
+}
+
+/// 2-fold check by material folder: fit on one half, score the other.
+fn evaluate(
+    pairs: &[PairReport],
+    held: &[(usize, Texels)],
+    gloss: &[(f32, f32, u32)],
+    spec: &[(f32, f32, u32)],
+    spec_d: &[(f32, f32, u32)],
+    min_materials: usize,
+) -> Eval {
+    // Group id -> fold, from the materials' folders.
+    let mut fold_of_group: BTreeMap<u32, u32> = BTreeMap::new();
+    for p in pairs {
+        fold_of_group
+            .entry(p.group)
+            .or_insert_with(|| fold_of(&p.material));
+    }
+    type Pred<'a> = Box<dyn Fn(&[f32; 4]) -> Option<f32> + 'a>;
+    // (errors of medians, correlations) per predictor.
+    let mut acc: Vec<(Vec<f32>, Vec<f32>)> = vec![Default::default(); 5];
+    for fold in 0..2u32 {
+        let train = |g: u32| fold_of_group.get(&g).copied() != Some(fold);
+        let cal = Calibration {
+            gloss: fit_where(gloss, false, min_materials, train),
+            spec: fit_where(spec, true, min_materials, train),
+            spec_dielectric: fit_where(spec_d, false, min_materials, train),
+            ..Default::default()
+        };
+        let preds: [(Pred, usize, bool); 5] = [
+            (Box::new(|t| Some(t[0])), 2, true),
+            (Box::new(|t| cal.gloss.at(t[0])), 2, true),
+            (Box::new(|t| Some(t[1].max(0.0).sqrt().min(1.0))), 3, false),
+            (Box::new(|t| cal.spec.at(t[1])), 3, false),
+            (Box::new(|t| cal.spec_at(t[1], t[0])), 3, false),
+        ];
+        for (i, texels) in held {
+            let p = &pairs[*i];
+            if train(p.group) {
+                continue;
+            }
+            for (k, (f, want, is_gloss)) in preds.iter().enumerate() {
+                if (*is_gloss && !p.gloss_used) || (!*is_gloss && !p.spec_used) {
+                    continue;
+                }
+                let v: Vec<(f32, f32)> = texels
+                    .iter()
+                    .filter_map(|t| f(t).map(|x| (x.clamp(0.0, 1.0), t[*want])))
+                    .collect();
+                if v.is_empty() {
+                    continue;
+                }
+                let e = median(v.iter().map(|x| x.0).collect())
+                    - median(v.iter().map(|x| x.1).collect());
+                acc[k].0.push(e);
+                if let Some(c) = pearson_iter(v.iter().copied()) {
+                    acc[k].1.push(c);
+                }
+            }
+        }
+    }
+    let score = |(e, c): &(Vec<f32>, Vec<f32>)| Score {
+        n: e.len(),
+        median_abs_err: median(e.iter().map(|v| v.abs()).collect()),
+        bias: if e.is_empty() {
+            0.0
+        } else {
+            e.iter().sum::<f32>() / e.len() as f32
+        },
+        median_corr: (!c.is_empty()).then(|| median(c.clone())),
+        n_corr: c.len(),
+    };
+    Eval {
+        gloss_formula: score(&acc[0]),
+        gloss_table: score(&acc[1]),
+        spec_formula: score(&acc[2]),
+        spec_f0_table: score(&acc[3]),
+        spec_tables: score(&acc[4]),
     }
 }
 
@@ -592,7 +820,8 @@ mod tests {
     }
 
     /// A named FO76 map the archives lack, and FO4 specular switched off,
-    /// keep that quantity out of the fit instead of passing as "flat".
+    /// keep out of the fit instead of passing as "flat" (specular off: the
+    /// whole pair, since its gloss is then a default).
     #[test]
     fn missing_maps_and_disabled_specular_stay_out() {
         let (d4, d76) = (crate::testutil::tempdir(), crate::testutil::tempdir());
@@ -610,22 +839,44 @@ mod tests {
             &dds(&Image::filled(64, 64, [10, 10, 0, 255])),
         );
         let mut m4 = Bgsm::new(2);
-        m4.specular_enabled = false;
+        m4.specular_enabled = true;
         m4.smoothness = 0.6;
         put(
             &d4,
             "materials/a.bgsm",
+            &Material::Bgsm(Box::new(m4.clone())).to_bytes(),
+        );
+        // Same maps, FO4 specular off.
+        put(
+            &d76,
+            "materials/b.bgsm",
+            &std::fs::read(d76.join("materials/a.bgsm")).unwrap(),
+        );
+        m4.specular_enabled = false;
+        put(
+            &d4,
+            "materials/b.bgsm",
             &Material::Bgsm(Box::new(m4)).to_bytes(),
         );
         let fo4 = DataSource::open("fo4", &d4, true).unwrap();
         let fo76 = DataSource::open("fo76", &d76, true).unwrap();
         let c = run(&fo4, &fo76, 0.3, usize::MAX, 1);
-        let p = &c.pairs[0];
-        assert!(!p.gloss_used && !p.spec_used, "{p:#?}");
-        assert_eq!(c.pairs_used, 0);
-        assert!(p.skipped.as_deref().unwrap().contains("_l missing"));
-        assert!(p.skipped.as_deref().unwrap().contains("specular disabled"));
-        assert!(c.gloss.x.is_empty() && c.spec.x.is_empty());
+        let a = c
+            .pairs
+            .iter()
+            .find(|p| p.material.ends_with("a.bgsm"))
+            .unwrap();
+        assert!(!a.gloss_used && a.spec_used, "{a:#?}");
+        assert!(a.notes.iter().any(|n| n.contains("_l missing")));
+        let b = c
+            .pairs
+            .iter()
+            .find(|p| p.material.ends_with("b.bgsm"))
+            .unwrap();
+        assert!(!b.gloss_used && !b.spec_used);
+        assert_eq!(b.skipped.as_deref(), Some("fo4 specular disabled"));
+        assert_eq!(c.pairs_used, 1);
+        assert!(c.gloss.x.is_empty());
     }
 
     #[test]
@@ -635,5 +886,78 @@ mod tests {
             .collect();
         assert!(fit(&one, false, 3).x.is_empty());
         assert!(!fit(&one, false, 1).x.is_empty());
+    }
+
+    /// FO4 crates keep their surface detail in the specular map; FO76 keeps
+    /// it in smoothness, with a flat dielectric F0. The smoothness table
+    /// for non-metal texels puts the detail back where FO4 has it, which
+    /// the F0 table can't, and the held-out check shows it. Materials sit
+    /// in separate folders so both folds have data.
+    #[test]
+    fn non_metal_specular_follows_smoothness() {
+        let (d4, d76) = (crate::testutil::tempdir(), crate::testutil::tempdir());
+        for i in 0..12u32 {
+            let ramp = move |x: u32| ((x * 2 + i * 3) % 256) as u8;
+            let l = Image::from_fn(128, 128, |x, _| [ramp(x), 0, 0, 255]);
+            let r = Image::filled(128, 128, [10, 10, 10, 255]);
+            // FO4: spec = 0.5 x smoothness, gloss flat.
+            let sg = Image::from_fn(128, 128, |x, _| [ramp(x) / 2, 153, 0, 255]);
+            let name = format!("set{i}/crate{i}");
+            let mut m76 = Bgsm::new(22);
+            m76.lighting_texture = format!("{name}_l.dds");
+            m76.specular_texture = format!("{name}_r.dds");
+            m76.smoothness = 1.0;
+            put(
+                &d76,
+                &format!("materials/{name}.bgsm"),
+                &Material::Bgsm(Box::new(m76)).to_bytes(),
+            );
+            put(&d76, &format!("textures/{name}_l.dds"), &dds(&l));
+            put(&d76, &format!("textures/{name}_r.dds"), &dds(&r));
+            let mut m4 = Bgsm::new(2);
+            m4.smooth_spec_texture = format!("{name}_s.dds");
+            m4.specular_enabled = true;
+            m4.specular_mult = 1.0;
+            m4.smoothness = 1.0;
+            put(
+                &d4,
+                &format!("materials/{name}.bgsm"),
+                &Material::Bgsm(Box::new(m4)).to_bytes(),
+            );
+            put(&d4, &format!("textures/{name}_s.dds"), &dds(&sg));
+        }
+        let fo4 = DataSource::open("fo4", &d4, true).unwrap();
+        let fo76 = DataSource::open("fo76", &d76, true).unwrap();
+        let c = run(&fo4, &fo76, 0.3, usize::MAX, 3);
+        assert_eq!(c.pairs_used, 12, "{:#?}", c.pairs);
+        for sm in [0.2f32, 0.6] {
+            let v = c.spec_at(0.04, sm).unwrap();
+            assert!((v - 0.5 * sm).abs() < 0.03, "{sm} -> {v}");
+        }
+        // Metal texels still use the F0 table.
+        assert_eq!(c.spec_at(0.5, 0.2), c.spec.at(0.5));
+        let e = c.eval.as_ref().unwrap();
+        assert!(e.spec_tables.n > 0 && e.spec_tables.n_corr > 0, "{e:?}");
+        assert!(e.spec_tables.median_corr.unwrap() > 0.9, "{e:?}");
+        assert!(
+            e.spec_f0_table.median_corr.is_none(),
+            "flat F0 gives no detail: {e:?}"
+        );
+        assert!(
+            e.spec_tables.median_abs_err < e.spec_formula.median_abs_err,
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn folds_keep_a_folder_together() {
+        assert_eq!(
+            fold_of("materials/a/x1.bgsm"),
+            fold_of("materials/a/x2.bgsm")
+        );
+        let folds: std::collections::BTreeSet<u32> = (0..20)
+            .map(|i| fold_of(&format!("materials/f{i}/x.bgsm")))
+            .collect();
+        assert_eq!(folds.len(), 2);
     }
 }

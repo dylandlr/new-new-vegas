@@ -1200,6 +1200,27 @@ fn calibrate76_cmd(a: Calibrate76Args) -> Result<()> {
     };
     show("gloss (fo76 smoothness -> fo4 gloss)", &c.gloss);
     show("spec (fo76 F0 -> fo4 specular)", &c.spec);
+    show(
+        "spec, non-metal (fo76 smoothness -> fo4 specular)",
+        &c.spec_dielectric,
+    );
+    if let Some(e) = &c.eval {
+        let line = |n: &str, s: &calibrate76::Score| {
+            eprintln!(
+                "held-out {n}: level median |err| {:.3}, bias {:+.3} (n {}); detail median corr {} (n {})",
+                s.median_abs_err,
+                s.bias,
+                s.n,
+                s.median_corr.map_or("-".into(), |c| format!("{c:.3}")),
+                s.n_corr
+            )
+        };
+        line("gloss, formula", &e.gloss_formula);
+        line("gloss, table", &e.gloss_table);
+        line("spec, formula", &e.spec_formula);
+        line("spec, F0 table", &e.spec_f0_table);
+        line("spec, F0 + smoothness tables", &e.spec_tables);
+    }
     eprintln!("wrote {}", a.out.display());
     Ok(())
 }

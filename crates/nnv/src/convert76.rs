@@ -12,7 +12,9 @@
 //! - `_s` green = smoothness x material smoothness, either unchanged
 //!   (default) or through a GGX-to-Phong curve (`--gloss-curve ggx`).
 //! - With `--calibration` (from `nnv calibrate76`), both channels come from
-//!   tables fitted on assets Fallout 4 and Fallout 76 both ship instead.
+//!   tables fitted on assets Fallout 4 and Fallout 76 both ship instead:
+//!   gloss from smoothness; specular from smoothness on non-metal texels
+//!   and from F0 on metal ones.
 //! - Diffuse x (1 - F0 luminance), in linear light. Fallout 76 lerps diffuse
 //!   toward the reflection by Fresnel(F0), so metal albedo barely shows there;
 //!   kept at full strength under FO4's model, metals glow like plastic.
@@ -179,11 +181,12 @@ pub fn convert_textures(
         }
         let s = l.as_ref().map_or(1.0, |l| l.get(x, y)[0] as f32 / 255.0) * smoothness_scale;
         let cal = opts.calibration.as_deref();
+        let s = s.clamp(0.0, 1.0);
         let g = cal
-            .and_then(|c| c.gloss.at(s.clamp(0.0, 1.0)))
+            .and_then(|c| c.gloss.at(s))
             .unwrap_or_else(|| gloss_from_smoothness(s, opts.gloss_curve));
         let sp = cal
-            .and_then(|c| c.spec.at(fl))
+            .and_then(|c| c.spec_at(fl, s))
             .unwrap_or_else(|| spec_from_f0(fl));
         let q = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
         [q(sp), q(g), 0, 255]

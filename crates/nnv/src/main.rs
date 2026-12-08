@@ -499,9 +499,6 @@ struct Calibrate76Args {
     /// Materials a table bin needs before it counts.
     #[arg(long, default_value_t = calibrate76::MIN_MATERIALS_PER_BIN)]
     min_materials: usize,
-    /// Materials a class needs for its own table (else the global one).
-    #[arg(long, default_value_t = calibrate76::MIN_CLASS_MATERIALS)]
-    min_class_materials: usize,
 }
 
 #[derive(Args)]
@@ -1185,14 +1182,7 @@ fn convert76_cmd(a: Convert76Args) -> Result<()> {
 fn calibrate76_cmd(a: Calibrate76Args) -> Result<()> {
     let fo4 = open_source(&a.fo4, None, "fo4", true)?;
     let fo76 = open_source(&a.fo76, None, "fo76", true)?;
-    let c = calibrate76::run(
-        &fo4,
-        &fo76,
-        a.min_corr,
-        a.limit,
-        a.min_materials,
-        a.min_class_materials,
-    );
+    let c = calibrate76::run(&fo4, &fo76, a.min_corr, a.limit, a.min_materials);
     std::fs::write(&a.out, serde_json::to_vec_pretty(&c)?)?;
     eprintln!(
         "{} materials in both games, {} used; classes used: {:?}",
@@ -1210,27 +1200,26 @@ fn calibrate76_cmd(a: Calibrate76Args) -> Result<()> {
     };
     show("gloss (fo76 smoothness -> fo4 gloss)", &c.gloss);
     show("spec (fo76 F0 -> fo4 specular)", &c.spec);
-    for (class, t) in &c.classes {
-        if !t.gloss.x.is_empty() {
-            show(&format!("  {class} gloss"), &t.gloss);
-        }
-        if !t.spec.x.is_empty() {
-            show(&format!("  {class} spec"), &t.spec);
-        }
-    }
+    show(
+        "spec, non-metal (fo76 smoothness -> fo4 specular)",
+        &c.spec_dielectric,
+    );
     if let Some(e) = &c.eval {
         let line = |n: &str, s: &calibrate76::Score| {
             eprintln!(
-                "held-out {n}: median |err| {:.3}, bias {:+.3} (n {})",
-                s.median_abs_err, s.bias, s.n
+                "held-out {n}: level median |err| {:.3}, bias {:+.3} (n {}); detail median corr {} (n {})",
+                s.median_abs_err,
+                s.bias,
+                s.n,
+                s.median_corr.map_or("-".into(), |c| format!("{c:.3}")),
+                s.n_corr
             )
         };
         line("gloss, formula", &e.gloss_formula);
-        line("gloss, global table", &e.gloss_global);
-        line("gloss, class tables", &e.gloss_class);
+        line("gloss, table", &e.gloss_table);
         line("spec, formula", &e.spec_formula);
-        line("spec, global table", &e.spec_global);
-        line("spec, class tables", &e.spec_class);
+        line("spec, F0 table", &e.spec_f0_table);
+        line("spec, F0 + smoothness tables", &e.spec_tables);
     }
     eprintln!("wrote {}", a.out.display());
     Ok(())

@@ -619,6 +619,24 @@ fn decide(
         if let Some(best) = candidates.get(label).and_then(|c| c.first())
             && best.score >= threshold
         {
+            // Fallout 76 reuses many Fallout 4 meshes under the same path.
+            // Those are Fallout 4 assets already: take Fallout 4's file and
+            // skip the conversion.
+            if label == "fo76"
+                && let Some((_, fo4)) = indexes.iter().find(|(i, _)| i.label == "fo4")
+                && fo4.contains(&best.path)
+            {
+                let mut c = best.clone();
+                c.source = "fo4".into();
+                return (
+                    Decision::Fo4,
+                    format!(
+                        "{} scored {:.2} in fo76 and Fallout 4 has the same file (threshold {:.2})",
+                        best.path, best.score, threshold
+                    ),
+                    Some(c),
+                );
+            }
             let d = if label == "fo4" {
                 Decision::Fo4
             } else if label == "fo76" {
@@ -790,6 +808,33 @@ mod tests {
         write_csv(&rows, &mut csv_out).unwrap();
         let text = String::from_utf8(csv_out).unwrap();
         assert!(text.lines().count() == 5 && text.contains("find_fanmade"));
+    }
+
+    #[test]
+    fn a_fallout76_pick_that_fallout4_also_ships_is_a_fallout4_match() {
+        let (fo34, _d1) = src_with("fo34", &["meshes/new_vegas/clutter/crate/cratelarge01.nif"]);
+        let (fo4, _d2) = src_with("fo4", &["meshes/setdressing/crates/cratelarge01.nif"]);
+        let (fo76, _d3) = src_with("fo76", &["meshes/setdressing/crates/cratelarge01.nif"]);
+        let aliases = default_aliases();
+        // FO4's own search proposes nothing here (as when its score missed),
+        // but FO4 is still a source the FO76 pick is checked against.
+        let (none, _d4) = src_with("fo4", &[]);
+        let empty = Index::build(&none, &[], &aliases);
+        let i76 = Index::build(&fo76, &[], &aliases);
+        let rows = run(
+            &fo34,
+            &[],
+            &[(&empty, &fo4), (&i76, &fo76)],
+            &[],
+            &aliases,
+            &MatchOptions::default(),
+        );
+        let r = &rows[0];
+        assert_eq!(r.decision, Decision::Fo4, "{}", r.reason);
+        let c = r.chosen.as_ref().unwrap();
+        assert_eq!(c.source, "fo4");
+        assert_eq!(c.path, "meshes/setdressing/crates/cratelarge01.nif");
+        assert!(r.reason.contains("Fallout 4 has the same file"));
     }
 
     #[test]

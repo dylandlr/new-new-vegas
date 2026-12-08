@@ -21,7 +21,7 @@ This repository contains code only, never game files.
 | `nnv selftest` | Runs every reader against your real game folders and writes a pass/fail report. **Run this first.** |
 | `nnv inventory` | Classifies every file of a data folder (archives and loose files), counts how often each mesh is placed in the world, flags problems (FNV-era meshes, low-res textures, missing files, old material versions) and ranks what to work on. |
 | `nnv profile` | Measures Fallout 4's own materials per surface class (metal, wood, stone...): brightness, specular, gloss, environment maps. |
-| `nnv match` | Proposes a FO4, FO76 or fan-made replacement for every mesh, in the order above, and flags NCR, Legion, Strip and securitron assets with the fan-made mods to check. Writes a review table. |
+| `nnv match` | Proposes a FO4, FO76 or fan-made replacement for every mesh, in the order above, and flags NCR, Legion, Strip and securitron assets with the fan-made mods to check. A FO76 pick whose path Fallout 4 also has (FO76 reuses many FO4 meshes) becomes a FO4 match. Writes a review table. |
 | `nnv review` | Merges a language model's answers to the review questions into the review table, refusing any answer that is not one of the asset's candidates. |
 | `nnv convert76` | Converts Fallout 76 materials and textures to Fallout 4 (BGSM v20-22 to v2; `_l` + `_r` to `_s`; metal diffuse darkened) and corrects their lighting against the profile. |
 | `nnv lightfix` | Checks FO4-format materials (Fallout 34 output, ported assets) against the profile and writes fixed copies. With `--meshes`, does the same for meshes whose shaders carry their own lighting values instead of a `.bgsm`, and patches those values in the mesh. Turns the material's receive-shadows flag on where most FO4 materials of the same kind have it on. On your PC no sampled FO4, FO76 or Fallout 34 `.bgsm` has it on, so in practice this changes nothing. |
@@ -89,7 +89,11 @@ Not verified yet (needs your game files; `nnv selftest` checks most of it):
 - How rebuilt tangents look in game. Measured on 300 Fallout 34 meshes:
   their tangents are right, but the bitangent is typically 45 to 55
   degrees off (the median per shape is 55), so `nnv tangents` rebuilds
-  1,201 of their 1,302 shapes. On 233 of Bethesda's own FO4 meshes it
+  1,201 of their 1,302 shapes. A later 400-mesh sample found the same
+  fault on all 1,340 shapes with tangents: every vertex stores bitangent
+  Y and Z as 0. On Fallout 34's large crate 891 of 1,118 vertices are
+  off; Fallout 4's own copy of that crate passes with none off. Whether
+  the rebuilt frames look right in game is not checked yet. On 233 of Bethesda's own FO4 meshes it
   rebuilds 1 shape of 768 (a machine gun receiver whose frames really are
   off by about 50 degrees).
 - Fallout 4's own assets are all in its archives, and mod managers deploy

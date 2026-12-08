@@ -60,7 +60,7 @@ pub struct ConvertOptions {
     pub gloss_curve: GlossCurve,
     /// 0 = no AO bake, 1 = multiply diffuse by AO fully.
     pub ao_strength: f32,
-    /// Linear F0 luminance above which a texel counts as metal.
+    /// Linear F0 luminance at and above which a texel counts as metal.
     pub metal_f0: f32,
     /// Lighting correction against a FO4 profile, when given.
     pub fix: FixOptions,
@@ -75,7 +75,7 @@ impl Default for ConvertOptions {
             prefix: "NNV76".into(),
             gloss_curve: GlossCurve::Linear,
             ao_strength: 0.0,
-            metal_f0: 0.2,
+            metal_f0: crate::calibrate76::METAL_F0,
             fix: FixOptions::default(),
             calibration: None,
         }
@@ -173,7 +173,7 @@ pub fn convert_textures(
     let smooth_spec = Image::from_fn(w, h, |x, y| {
         let f0 = f0_at(r.as_ref(), x, y);
         let fl = lum(f0);
-        if fl > opts.metal_f0 {
+        if fl >= opts.metal_f0 {
             metal += 1;
             for c in 0..3 {
                 metal_f0[c] += f0[c] as f64;
@@ -858,6 +858,48 @@ mod tests {
         let t = convert_textures(None, Some(&l), None, 1.0, &ConvertOptions::default());
         assert_eq!(t.smooth_spec.get(3, 0)[1], 240);
         assert_eq!(t.smooth_spec.get(3, 0)[0], 51);
+    }
+
+    /// Non-metal texels take the smoothness table, metal ones the F0
+    /// table, and texels between a blend.
+    #[test]
+    fn non_metal_texels_take_the_smoothness_table() {
+        use crate::calibrate76::{Calibration, Table};
+        let flat = |v: f32| Table {
+            x: vec![0.0, 1.0],
+            y: vec![v, v],
+            n: vec![100, 100],
+        };
+        let cal = Calibration {
+            spec: flat(0.8),
+            spec_dielectric: Table {
+                x: vec![0.0, 1.0],
+                y: vec![0.0, 0.4],
+                n: vec![100, 100],
+            },
+            ..Default::default()
+        };
+        let opts = ConvertOptions {
+            calibration: Some(std::sync::Arc::new(cal)),
+            ..Default::default()
+        };
+        let l = Image::filled(3, 1, [255, 0, 0, 255]);
+        // F0 0.04, 0.15 (between), 0.5 (metal), stored plain.
+        let r = Image::from_fn(3, 1, |x, _| {
+            let v = [10u8, 38, 128][x as usize];
+            [v, v, v, 255]
+        });
+        let t = convert_textures(None, Some(&l), Some(&r), 1.0, &opts);
+        let sp = |x| t.smooth_spec.get(x, 0)[0];
+        assert_eq!(sp(0), 102, "0.4 from smoothness 1");
+        assert_eq!(sp(2), 204, "0.8 from F0");
+        assert!(
+            sp(0) < sp(1) && sp(1) < sp(2),
+            "{} {} {}",
+            sp(0),
+            sp(1),
+            sp(2)
+        );
     }
 
     #[test]

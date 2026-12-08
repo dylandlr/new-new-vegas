@@ -1198,6 +1198,19 @@ fn calibrate76_cmd(a: Calibrate76Args) -> Result<()> {
                 .collect();
         eprintln!("{name}: {}", pts.join(" "));
     };
+    let count = |f: fn(&calibrate76::PairReport) -> bool| {
+        c.pairs.iter().filter(|p| f(p) && !p.duplicate).count()
+    };
+    eprintln!(
+        "distinct materials per table: gloss {}, spec {}, spec non-metal {}; duplicates left out {}",
+        count(|p| p.gloss_used),
+        count(|p| p.spec_used),
+        count(|p| p.spec_d_used),
+        c.pairs.iter().filter(|p| p.duplicate).count()
+    );
+    if c.gloss_table_dropped {
+        eprintln!("gloss table did worse than gloss = smoothness held out: dropped");
+    }
     show("gloss (fo76 smoothness -> fo4 gloss)", &c.gloss);
     show("spec (fo76 F0 -> fo4 specular)", &c.spec);
     show(

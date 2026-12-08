@@ -60,7 +60,7 @@ pub struct ConvertOptions {
     pub gloss_curve: GlossCurve,
     /// 0 = no AO bake, 1 = multiply diffuse by AO fully.
     pub ao_strength: f32,
-    /// Linear F0 luminance above which a texel counts as metal.
+    /// Linear F0 luminance at and above which a texel counts as metal.
     pub metal_f0: f32,
     /// Lighting correction against a FO4 profile, when given.
     pub fix: FixOptions,
@@ -75,7 +75,7 @@ impl Default for ConvertOptions {
             prefix: "NNV76".into(),
             gloss_curve: GlossCurve::Linear,
             ao_strength: 0.0,
-            metal_f0: 0.2,
+            metal_f0: crate::calibrate76::METAL_F0,
             fix: FixOptions::default(),
             calibration: None,
         }
@@ -173,7 +173,7 @@ pub fn convert_textures(
     let smooth_spec = Image::from_fn(w, h, |x, y| {
         let f0 = f0_at(r.as_ref(), x, y);
         let fl = lum(f0);
-        if fl > opts.metal_f0 {
+        if fl >= opts.metal_f0 {
             metal += 1;
             for c in 0..3 {
                 metal_f0[c] += f0[c] as f64;

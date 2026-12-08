@@ -1210,7 +1210,7 @@ fn calibrate76_cmd(a: Calibrate76Args) -> Result<()> {
     );
     if c.gloss_table_dropped {
         eprintln!(
-            "gloss table did worse than gloss = smoothness held out (by more than {}): dropped",
+            "gloss table did not beat gloss = smoothness held out (by more than {}): dropped",
             calibrate76::DROP_MARGIN
         );
     }

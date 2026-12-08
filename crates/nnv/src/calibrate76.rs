@@ -87,7 +87,7 @@ pub struct Calibration {
     /// nothing about where FO4 put its specular detail; FO76 smoothness
     /// does (on the shared crate, FO4's spec map correlates 0.995 with it).
     pub spec_dielectric: Table,
-    /// The gloss table did worse than gloss = smoothness on held-out
+    /// The gloss table did not clearly beat gloss = smoothness on held-out
     /// materials, so it was emptied and convert76 uses the formula.
     pub gloss_table_dropped: bool,
     /// Held-out check of the fit (2-fold by material folder).
@@ -316,40 +316,30 @@ pub fn sample_pair(
 /// Largest FO4 `specular_mult` a pair may have and still feed the
 /// specular fits.
 pub const MAX_SPEC_MULT: f32 = 2.0;
-/// How much worse (held-out median level error) the gloss table must do
-/// than gloss = smoothness to be dropped: the error's resampling noise is
-/// about 0.002, and a tie is no reason.
+/// How much better (held-out median level error) the gloss table must do
+/// than gloss = smoothness to ship: the error's resampling noise is about
+/// 0.002, so without a clear win the simpler formula stays.
 pub const DROP_MARGIN: f32 = 0.005;
 
-/// A placeholder FO76 map: named "default..." (Default_l, Default_noise),
-/// or a uniform pure white or black image (red and green).
-fn placeholder(path: &str, img: &Image) -> bool {
-    if placeholder_name(path) {
-        return true;
-    }
+/// A placeholder FO76 map: a uniform pure white or black image in the
+/// first `channels` channels (`_l` uses red only, and single-channel
+/// formats may decode green as 0; `_r` uses red and green at least). Names
+/// say nothing: Default_r is the standard 0.04 dielectric F0 and
+/// Default_noise real roughness detail.
+fn placeholder(img: &Image, channels: usize) -> bool {
     let mut it = img.pixels();
     let Some(first) = it.next().copied() else {
         return false;
     };
-    // Red and green: the channels every map here uses (two-channel
-    // formats decode blue as 0).
-    let extreme = first[..2].iter().all(|&c| c >= 250) || first[..2].iter().all(|&c| c <= 5);
+    let c = &first[..channels];
+    let extreme = c.iter().all(|&v| v >= 250) || c.iter().all(|&v| v <= 5);
     extreme
         && it.all(|p| {
-            p[..2]
+            p[..channels]
                 .iter()
-                .zip(&first[..2])
+                .zip(c)
                 .all(|(a, b)| a.abs_diff(*b) <= 2)
         })
-}
-
-/// A map named "default..." (Default_l, Default_noise).
-fn placeholder_name(path: &str) -> bool {
-    path.rsplit(['\\', '/'])
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase()
-        .starts_with("default")
 }
 
 /// Whether either side of the samples is (nearly) uniform.
@@ -506,14 +496,10 @@ pub fn run(
                 rep.notes.push("spec: fo76 _r missing".into());
             }
             // Placeholder maps say nothing about the surface.
-            if l.as_ref()
-                .is_some_and(|i| placeholder(&m76.lighting_texture, i))
-            {
+            if l.as_ref().is_some_and(|i| placeholder(i, 1)) {
                 rep.notes.push("gloss: fo76 _l is a placeholder".into());
             }
-            if r.as_ref()
-                .is_some_and(|i| placeholder(&m76.specular_texture, i))
-            {
+            if r.as_ref().is_some_and(|i| placeholder(i, 2)) {
                 rep.notes.push("spec: fo76 _r is a placeholder".into());
             }
             // convert76 writes multipliers of 1, so FO4 values far above 1
@@ -527,6 +513,12 @@ pub fn run(
             if m4.smoothness > 1.0 {
                 rep.notes
                     .push(format!("gloss: fo4 smoothness {} above 1", m4.smoothness));
+            }
+            // FO76 smoothness is the x of the gloss and non-metal tables;
+            // clamped from far above 1 (seen: 5, 10) it piles up at 1.
+            if m76.smoothness > 1.0 {
+                rep.notes
+                    .push(format!("gloss: fo76 smoothness {} above 1", m76.smoothness));
             }
             if !m4.specular_enabled {
                 // A choice to have no specular; its gloss is then a default,
@@ -545,12 +537,6 @@ pub fn run(
                 rep.skipped = Some("fo4 _s unreadable".into());
                 return Some((rep, Samples::default()));
             };
-            // By name only: FO4 often pairs a uniform white `_s` with
-            // scalars that set the level.
-            if placeholder_name(&m4.smooth_spec_texture) {
-                rep.skipped = Some("fo4 _s is a placeholder".into());
-                return Some((rep, Samples::default()));
-            }
             let s = Some(s);
             if l.is_none() && r.is_none() {
                 rep.skipped = Some("fo76 has neither _l nor _r".into());
@@ -620,7 +606,7 @@ pub fn run(
             let d_use = admit(rep.spec_d_corr, &dielectric)
                 && !vetoed("spec from smoothness:")
                 && !vetoed("spec: fo4")
-                && !vetoed("gloss: fo76 _l")
+                && !vetoed("gloss: fo76")
                 && !vetoed("spec: fo76 _r");
             rep.gloss_used = g_use;
             rep.spec_used = s_use;
@@ -668,11 +654,11 @@ pub fn run(
     ));
     pairs.sort_by(|a, b| a.material.cmp(&b.material));
     let mut gloss_table = fit(&gloss, false, min_materials);
-    // Ship the table only where it beats the formula on materials it
-    // wasn't fitted on.
+    // Ship the table only where it clearly beats the formula on materials
+    // it wasn't fitted on.
     let gloss_table_dropped = eval.as_ref().is_some_and(|e| {
         e.gloss_table.n > 0
-            && e.gloss_table.median_abs_err > e.gloss_formula.median_abs_err + DROP_MARGIN
+            && e.gloss_table.median_abs_err + DROP_MARGIN >= e.gloss_formula.median_abs_err
     });
     if gloss_table_dropped {
         gloss_table = Table::default();
@@ -1228,28 +1214,29 @@ mod tests {
     fn placeholders_and_runaway_scalars_stay_out() {
         let white = Image::filled(64, 64, [255, 255, 255, 255]);
         let ramp = Image::from_fn(64, 64, |x, _| [(x * 4) as u8, (x * 4) as u8, 0, 255]);
-        assert!(placeholder("x\\banner_r.dds", &white));
-        assert!(placeholder("shared\\Default_l.dds", &ramp));
-        assert!(!placeholder("x\\crate_l.dds", &ramp));
-        assert!(!placeholder(
-            "x\\grey_s.dds",
-            &Image::filled(64, 64, [128, 128, 128, 255])
-        ));
+        assert!(placeholder(&white, 2));
+        assert!(!placeholder(&ramp, 1));
+        // The standard dielectric F0 (Default_r) is data.
+        assert!(!placeholder(&Image::filled(64, 64, [10, 10, 10, 255]), 2));
+        // A single-channel white _l decoded as (255, 0, 0).
+        assert!(placeholder(&Image::filled(64, 64, [255, 0, 0, 255]), 1));
+        assert!(!placeholder(&Image::filled(64, 64, [255, 0, 0, 255]), 2));
 
         let (d4, d76) = (crate::testutil::tempdir(), crate::testutil::tempdir());
         put(&d76, "textures/ramp_l.dds", &dds(&ramp));
         put(&d76, "textures/white_r.dds", &dds(&white));
         put(&d4, "textures/ramp_s.dds", &dds(&ramp));
-        // (name, FO76 _r, FO4 _s, FO4 specular_mult)
-        for (name, r, s, mult) in [
-            ("banner", "white_r.dds", "ramp_s.dds", 1.0),
-            ("nos", "", "", 1.0),
-            ("hot", "", "ramp_s.dds", 10.0),
+        // (name, FO76 _r, FO4 _s, FO4 specular_mult, FO76 smoothness)
+        for (name, r, s, mult, sm) in [
+            ("banner", "white_r.dds", "ramp_s.dds", 1.0, 1.0),
+            ("nos", "", "", 1.0, 1.0),
+            ("hot", "", "ramp_s.dds", 10.0, 1.0),
+            ("slick", "", "ramp_s.dds", 1.0, 10.0),
         ] {
             let mut m76 = Bgsm::new(22);
             m76.lighting_texture = "ramp_l.dds".into();
             m76.specular_texture = r.into();
-            m76.smoothness = 1.0;
+            m76.smoothness = sm;
             put(
                 &d76,
                 &format!("materials/{name}.bgsm"),
@@ -1281,7 +1268,14 @@ mod tests {
             hot.gloss_used && !hot.spec_used && !hot.spec_d_used,
             "{hot:#?}"
         );
-        assert!(c.spec.x.is_empty() && c.spec_dielectric.x.is_empty());
+        // A clamped FO76 smoothness says nothing about gloss or the
+        // smoothness table; its F0 still feeds the F0 table.
+        let slick = get("slick");
+        assert!(
+            !slick.gloss_used && slick.spec_used && !slick.spec_d_used,
+            "{slick:#?}"
+        );
+        assert!(c.spec_dielectric.x.is_empty());
     }
 
     #[test]

@@ -496,6 +496,9 @@ struct Calibrate76Args {
     /// Stop after this many shared materials.
     #[arg(long, default_value_t = usize::MAX)]
     limit: usize,
+    /// Materials a table bin needs before it counts.
+    #[arg(long, default_value_t = calibrate76::MIN_MATERIALS_PER_BIN)]
+    min_materials: usize,
 }
 
 #[derive(Args)]
@@ -1179,7 +1182,7 @@ fn convert76_cmd(a: Convert76Args) -> Result<()> {
 fn calibrate76_cmd(a: Calibrate76Args) -> Result<()> {
     let fo4 = open_source(&a.fo4, None, "fo4", true)?;
     let fo76 = open_source(&a.fo76, None, "fo76", true)?;
-    let c = calibrate76::run(&fo4, &fo76, a.min_corr, a.limit);
+    let c = calibrate76::run(&fo4, &fo76, a.min_corr, a.limit, a.min_materials);
     std::fs::write(&a.out, serde_json::to_vec_pretty(&c)?)?;
     eprintln!(
         "{} materials in both games, {} used; classes used: {:?}",

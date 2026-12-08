@@ -32,6 +32,9 @@ use std::collections::BTreeMap;
 pub const SIDE: u32 = 64;
 /// Bins per table.
 pub const BINS: usize = 20;
+/// Default for the materials a bin needs before it counts (texel counts
+/// alone let one big flat material make a bin).
+pub const MIN_MATERIALS_PER_BIN: usize = 3;
 
 /// A monotone lookup table: `x` ascending, `y` non-decreasing.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -111,6 +114,9 @@ pub struct PairReport {
     pub gloss_used: bool,
     /// Whether its specular texels went into the specular fit.
     pub spec_used: bool,
+    /// Why one quantity of the pair was left out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     /// Why the pair was not used, if it wasn't.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skipped: Option<String>,
@@ -188,8 +194,11 @@ pub fn sample_pair(
             } else {
                 0.0
             };
-            out.gloss.push((sm.clamp(0.0, 1.0), sg * fo4.smoothness));
-            out.spec.push((f0.clamp(0.0, 1.0), spec));
+            // convert76 writes multipliers of 1 and clamps the map to 0..1,
+            // so FO4 values above 1 can't be reproduced: clamp them too.
+            out.gloss
+                .push((sm.clamp(0.0, 1.0), (sg * fo4.smoothness).clamp(0.0, 1.0)));
+            out.spec.push((f0.clamp(0.0, 1.0), spec.clamp(0.0, 1.0)));
         }
     }
     out
@@ -197,21 +206,24 @@ pub fn sample_pair(
 
 /// Binned medians over 0..1 (gloss) or a square-root scale (F0, which
 /// crowds near 0.04), made non-decreasing.
-pub fn fit(points: &[(f32, f32)], sqrt_scale: bool) -> Table {
+/// Points are (x, y, material id).
+pub fn fit(points: &[(f32, f32, u32)], sqrt_scale: bool, min_materials: usize) -> Table {
     let key = |x: f32| if sqrt_scale { x.max(0.0).sqrt() } else { x };
     let mut bins: Vec<Vec<f32>> = vec![Vec::new(); BINS];
     let mut xs: Vec<Vec<f32>> = vec![Vec::new(); BINS];
-    for &(x, y) in points {
+    let mut mats: Vec<std::collections::BTreeSet<u32>> = vec![Default::default(); BINS];
+    for &(x, y, m) in points {
         let b = ((key(x) * BINS as f32) as usize).min(BINS - 1);
         bins[b].push(y);
         xs[b].push(x);
+        mats[b].insert(m);
     }
     let mut x = Vec::new();
     let mut y = Vec::new();
     let mut n = Vec::new();
-    for (b, xv) in bins.into_iter().zip(xs) {
+    for ((b, xv), m) in bins.into_iter().zip(xs).zip(mats) {
         // Thin bins are noise.
-        if b.len() < 64 {
+        if b.len() < 64 || m.len() < min_materials {
             continue;
         }
         n.push(b.len() as u64);
@@ -270,7 +282,13 @@ fn diffuse_median(i: &Image) -> f32 {
 
 /// Run over every BGSM path both sources have. `min_corr` is the
 /// correlation a pair needs (on either quantity) to feed that quantity's fit.
-pub fn run(fo4: &DataSource, fo76: &DataSource, min_corr: f32, limit: usize) -> Calibration {
+pub fn run(
+    fo4: &DataSource,
+    fo76: &DataSource,
+    min_corr: f32,
+    limit: usize,
+    min_materials: usize,
+) -> Calibration {
     let both: Vec<&String> = fo76
         .files
         .keys()
@@ -299,6 +317,19 @@ pub fn run(fo4: &DataSource, fo76: &DataSource, min_corr: f32, limit: usize) -> 
             }
             let l = tex(fo76, &m76.lighting_texture);
             let r = tex_f0(fo76, &m76.specular_texture);
+            // A map the material names but the archives lack would read as
+            // the default constant and pass as "flat": leave that quantity
+            // out instead.
+            if l.is_none() && !m76.lighting_texture.trim().is_empty() {
+                rep.notes.push("gloss: fo76 _l missing".into());
+            }
+            if r.is_none() && !m76.specular_texture.trim().is_empty() {
+                rep.notes.push("spec: fo76 _r missing".into());
+            }
+            if !m4.specular_enabled {
+                // A choice to have no specular, not a mapping from F0.
+                rep.notes.push("spec: fo4 specular disabled".into());
+            }
             let s = tex(fo4, &m4.smooth_spec_texture);
             if s.is_none() && !m4.smooth_spec_texture.trim().is_empty() {
                 rep.skipped = Some("fo4 _s unreadable".into());
@@ -331,7 +362,8 @@ pub fn run(fo4: &DataSource, fo76: &DataSource, min_corr: f32, limit: usize) -> 
     let mut spec = Vec::new();
     let mut used = 0;
     let mut pairs = Vec::new();
-    for (mut rep, smp) in results {
+    for (id, (mut rep, smp)) in results.into_iter().enumerate() {
+        let id = id as u32;
         if rep.skipped.is_none() {
             let g_ok = rep.gloss_corr.is_some_and(|c| c >= min_corr);
             let s_ok = rep.spec_corr.is_some_and(|c| c >= min_corr);
@@ -349,28 +381,31 @@ pub fn run(fo4: &DataSource, fo76: &DataSource, min_corr: f32, limit: usize) -> 
                 };
                 span(|p| p.0) < 0.02 || span(|p| p.1) < 0.02
             };
-            let g_use = g_ok || flat(&smp.gloss);
-            let s_use = s_ok || flat(&smp.spec);
+            let vetoed = |q: &str| rep.notes.iter().any(|n| n.starts_with(q));
+            let g_use = (g_ok || flat(&smp.gloss)) && !vetoed("gloss:");
+            let s_use = (s_ok || flat(&smp.spec)) && !vetoed("spec:");
             rep.gloss_used = g_use;
             rep.spec_used = s_use;
             if g_use {
-                gloss.extend_from_slice(&smp.gloss);
+                gloss.extend(smp.gloss.iter().map(|&(x, y)| (x, y, id)));
             }
             if s_use {
-                spec.extend_from_slice(&smp.spec);
+                spec.extend(smp.spec.iter().map(|&(x, y)| (x, y, id)));
             }
             if g_use || s_use {
                 used += 1;
-            } else {
+            } else if rep.notes.is_empty() {
                 rep.skipped = Some("texels don't correlate (different layout?)".into());
+            } else {
+                rep.skipped = Some(rep.notes.join("; "));
             }
         }
         pairs.push(rep);
     }
     pairs.sort_by(|a, b| a.material.cmp(&b.material));
     Calibration {
-        gloss: fit(&gloss, false),
-        spec: fit(&spec, true),
+        gloss: fit(&gloss, false, min_materials),
+        spec: fit(&spec, true, min_materials),
         pairs_found: both.len(),
         pairs_used: used,
         pairs,
@@ -400,9 +435,9 @@ mod tests {
             if (0.40..0.45).contains(&x) {
                 y = 0.1; // a dip
             }
-            pts.push((x, y));
+            pts.push((x, y, (i % 7) as u32));
         }
-        let t = fit(&pts, false);
+        let t = fit(&pts, false, 3);
         assert!(t.y.windows(2).all(|w| w[0] <= w[1] + 1e-6), "{:?}", t.y);
         assert!((t.at(0.8).unwrap() - 0.4).abs() < 0.03);
         assert!((t.at(0.1).unwrap() - 0.05).abs() < 0.03);
@@ -493,7 +528,7 @@ mod tests {
         );
         let fo4 = DataSource::open("fo4", &d4, true).unwrap();
         let fo76 = DataSource::open("fo76", &d76, true).unwrap();
-        let c = run(&fo4, &fo76, 0.3, usize::MAX);
+        let c = run(&fo4, &fo76, 0.3, usize::MAX, 1);
         assert_eq!(c.pairs_found, 2);
         // Both pairs feed the (flat) specular fit; only the aligned one the
         // gloss fit.
@@ -549,10 +584,56 @@ mod tests {
         put(&d4, "textures/a_s.dds", &dds(&flat));
         let fo4 = DataSource::open("fo4", &d4, true).unwrap();
         let fo76 = DataSource::open("fo76", &d76, true).unwrap();
-        let c = run(&fo4, &fo76, 0.3, usize::MAX);
+        let c = run(&fo4, &fo76, 0.3, usize::MAX, 1);
         assert!(c.pairs[0].gloss_used, "{:#?}", c.pairs);
         for s in [0.1f32, 0.5, 0.9] {
             assert!((c.gloss.at(s).unwrap() - 0.6).abs() < 0.02);
         }
+    }
+
+    /// A named FO76 map the archives lack, and FO4 specular switched off,
+    /// keep that quantity out of the fit instead of passing as "flat".
+    #[test]
+    fn missing_maps_and_disabled_specular_stay_out() {
+        let (d4, d76) = (crate::testutil::tempdir(), crate::testutil::tempdir());
+        let mut m76 = Bgsm::new(22);
+        m76.lighting_texture = "gone_l.dds".into();
+        m76.specular_texture = "here_r.dds".into();
+        put(
+            &d76,
+            "materials/a.bgsm",
+            &Material::Bgsm(Box::new(m76)).to_bytes(),
+        );
+        put(
+            &d76,
+            "textures/here_r.dds",
+            &dds(&Image::filled(64, 64, [10, 10, 0, 255])),
+        );
+        let mut m4 = Bgsm::new(2);
+        m4.specular_enabled = false;
+        m4.smoothness = 0.6;
+        put(
+            &d4,
+            "materials/a.bgsm",
+            &Material::Bgsm(Box::new(m4)).to_bytes(),
+        );
+        let fo4 = DataSource::open("fo4", &d4, true).unwrap();
+        let fo76 = DataSource::open("fo76", &d76, true).unwrap();
+        let c = run(&fo4, &fo76, 0.3, usize::MAX, 1);
+        let p = &c.pairs[0];
+        assert!(!p.gloss_used && !p.spec_used, "{p:#?}");
+        assert_eq!(c.pairs_used, 0);
+        assert!(p.skipped.as_deref().unwrap().contains("_l missing"));
+        assert!(p.skipped.as_deref().unwrap().contains("specular disabled"));
+        assert!(c.gloss.x.is_empty() && c.spec.x.is_empty());
+    }
+
+    #[test]
+    fn a_bin_needs_several_materials() {
+        let one: Vec<_> = (0..10_000)
+            .map(|i| ((i % 100) as f32 / 100.0, 0.5, 0))
+            .collect();
+        assert!(fit(&one, false, 3).x.is_empty());
+        assert!(!fit(&one, false, 1).x.is_empty());
     }
 }

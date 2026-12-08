@@ -92,8 +92,10 @@ Not verified yet (needs your game files; `nnv selftest` checks most of it):
   1,201 of their 1,302 shapes. A later 400-mesh sample found the same
   fault on all 1,340 shapes with tangents: every vertex stores bitangent
   Y and Z as 0. On Fallout 34's large crate 891 of 1,118 vertices are
-  off; Fallout 4's own copy of that crate passes with none off. Whether
-  the rebuilt frames look right in game is not checked yet. On 233 of Bethesda's own FO4 meshes it
+  off; Fallout 4's own copy of that crate passes with none off. In game,
+  under one side light, the rebuilt crate's relief is lit like vanilla's
+  (east face correlation +0.95), and the original's is reversed (-0.76).
+  Only that crate has been looked at in game. On 233 of Bethesda's own FO4 meshes it
   rebuilds 1 shape of 768 (a machine gun receiver whose frames really are
   off by about 50 degrees).
 - Fallout 4's own assets are all in its archives, and mod managers deploy

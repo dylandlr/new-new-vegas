@@ -373,10 +373,63 @@ fn decode(bytes: &[u8]) -> Result<Image> {
 }
 
 /// Copy a texture under the prefix unchanged; returns the material string.
+/// A Fallout 76 texture made readable the way Fallout 4 reads textures.
+///
+/// - Signed BC4/BC5 (nearly every FO76 normal map is BC5_SNORM) becomes
+///   unsigned: no FO4 texture is signed, and FO4's shaders unpack normals
+///   as `2x - 1` from unsigned values, so a signed map comes out tilted.
+///   Mips are rebuilt from the top level.
+/// - sRGB formats are relabelled plain with the same bits: FO4 ships no
+///   sRGB textures, so its shaders expect gamma-space values, and an sRGB
+///   label would make the GPU hand them linear ones (darker).
+///
+/// Anything else, or a file that doesn't parse, comes back unchanged.
+pub fn fo4_texture(bytes: &[u8]) -> (Vec<u8>, Option<String>) {
+    let Ok(dds) = Dds::parse(bytes) else {
+        return (bytes.to_vec(), None);
+    };
+    let f = dds.info.format;
+    let unsigned = match f {
+        Format::Bc5Snorm => Some(Format::Bc5),
+        Format::Bc4Snorm => Some(Format::Bc4),
+        _ => None,
+    };
+    if let Some(to) = unsigned {
+        if dds.info.cubemap || dds.info.depth > 1 {
+            return (bytes.to_vec(), Some(format!("left_signed:{}", f.name())));
+        }
+        let rebuilt = dds
+            .decode(0, 0)
+            .and_then(|img| Dds::encode(&img, to, MipFilter::Linear, dds.info.mip_count > 1));
+        return match rebuilt {
+            Ok(b) => (b, Some(format!("unsigned:{}->{}", f.name(), to.name()))),
+            Err(e) => (
+                bytes.to_vec(),
+                Some(format!("left_signed:{}:{e}", f.name())),
+            ),
+        };
+    }
+    if f.is_srgb() {
+        let mut d = dds;
+        d.info.format = f.with_srgb(false);
+        if let Ok(b) = d.to_bytes() {
+            return (
+                b,
+                Some(format!("plain:{}->{}", f.name(), d.info.format.name())),
+            );
+        }
+    }
+    (bytes.to_vec(), None)
+}
+
 fn copy_tex(src: &DataSource, out_root: &Path, tex: &str, prefix: &str, row: &mut Row) -> String {
     match load(src, tex) {
         Some((p, b)) => {
             let to = retarget(prefix, &p);
+            let (b, note) = fo4_texture(&b);
+            if let Some(n) = note {
+                row.notes.push(format!("{n}:{to}"));
+            }
             match write_file(out_root, &to, &b) {
                 Ok(()) => row.written.push(to.clone()),
                 Err(e) => row.notes.push(format!("write_failed:{to}:{e}")),
@@ -545,7 +598,13 @@ fn convert_one(
                         let f = if alpha { Format::Bc3 } else { Format::Bc1 };
                         Dds::encode(img, f, MipFilter::Srgb, true)?
                     }
-                    _ => d_bytes.clone(),
+                    _ => {
+                        let (b, note) = fo4_texture(d_bytes);
+                        if let Some(n) = note {
+                            row.notes.push(format!("{n}:{to}"));
+                        }
+                        b
+                    }
                 };
                 write_file(out_root, &to, &bytes)?;
                 row.written.push(to.clone());
@@ -684,6 +743,43 @@ pub fn materials_of_meshes(src: &DataSource, meshes: &[String]) -> (Vec<String>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_normal_maps_become_unsigned_and_srgb_is_relabelled() {
+        // A signed BC5 file: any BC5 payload relabelled BC5_SNORM.
+        let mut img = Image::filled(16, 16, [0, 0, 0, 255]);
+        for (i, p) in img.pixels_mut().enumerate() {
+            p[0] = (i * 7 % 256) as u8;
+            p[1] = (i * 13 % 256) as u8;
+        }
+        let mut d =
+            Dds::parse(&Dds::encode(&img, Format::Bc5, MipFilter::Linear, true).unwrap()).unwrap();
+        d.info.format = Format::Bc5Snorm;
+        let signed = d.to_bytes().unwrap();
+        let want = Dds::parse(&signed).unwrap().decode(0, 0).unwrap();
+        let (out, note) = fo4_texture(&signed);
+        let o = Dds::parse(&out).unwrap();
+        assert_eq!(o.info.format, Format::Bc5);
+        assert_eq!(o.info.mip_count, 5);
+        assert!(note.unwrap().starts_with("unsigned:BC5_SNORM"));
+        let got = o.decode(0, 0).unwrap();
+        for (a, b) in got.pixels().zip(want.pixels()) {
+            for c in 0..2 {
+                assert!((a[c] as i32 - b[c] as i32).abs() <= 2, "{a:?} {b:?}");
+            }
+        }
+
+        let srgb = Dds::encode(&img, Format::Bc1Srgb, MipFilter::Srgb, true).unwrap();
+        let (out, note) = fo4_texture(&srgb);
+        let (a, b) = (Dds::parse(&out).unwrap(), Dds::parse(&srgb).unwrap());
+        assert_eq!(a.info.format, Format::Bc1);
+        assert_eq!(a.data, b.data);
+        assert!(note.unwrap().starts_with("plain:"));
+
+        let plain = Dds::encode(&img, Format::Bc1, MipFilter::Srgb, true).unwrap();
+        assert_eq!(fo4_texture(&plain), (plain.clone(), None));
+        assert_eq!(fo4_texture(b"not a dds"), (b"not a dds".to_vec(), None));
+    }
     use crate::profile::{ClassProfile, Stat};
     use crate::testutil::tempdir;
 

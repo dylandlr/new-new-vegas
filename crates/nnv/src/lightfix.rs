@@ -142,9 +142,10 @@ pub fn assess(
         ));
         a.fix.diffuse_scale = Some(target / l);
     }
-    // Fallout 34 writes every material with shadow receiving off, which
-    // leaves its surfaces lit inside shadows. Turned on only for classes
-    // where most Fallout 4 materials have it on.
+    // Turned on only for classes where most Fallout 4 materials have it on.
+    // Sampled on dyl's PC, no FO4 (44), FO76 (254) or Fallout 34 (239)
+    // `.bgsm` has it on, so the flag is off in vanilla too and this rarely
+    // fires.
     if !m.receive_shadows
         && let Some(f) = cp.receive_shadows_fraction
         && f >= 0.5

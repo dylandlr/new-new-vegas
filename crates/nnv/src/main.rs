@@ -814,16 +814,25 @@ fn open_source(
     skip_plugins: bool,
 ) -> Result<DataSource> {
     let label = label.unwrap_or(default_label);
-    let ds = DataSource::open(label, data, skip_plugins)
+    // Fallout 4 is the reference for what the base game has. Loose files in
+    // its Data folder are mods (Fallout 34 included, when Vortex deploys it
+    // there), so only its archives and plugins count.
+    let archives_only = label == "fo4";
+    let ds = DataSource::open_with(label, data, skip_plugins, archives_only)
         .with_context(|| format!("opening {}", data.display()))?;
     for e in &ds.errors {
         eprintln!("warning ({label}): {e}");
     }
     eprintln!(
-        "{label}: {} files indexed from {} ({} archives plus loose files)",
+        "{label}: {} files indexed from {} ({} archives {})",
         ds.files.len(),
         ds.root.display(),
-        ds.archives.len()
+        ds.archives.len(),
+        if archives_only {
+            "and plugins; loose files ignored as mods"
+        } else {
+            "plus loose files"
+        }
     );
     Ok(ds)
 }

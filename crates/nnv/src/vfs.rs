@@ -67,7 +67,21 @@ impl DataSource {
     ///
     /// `skip_plugins` drops `.esp/.esm/.esl` from the index; fan-made sources use
     /// it so their plugins are never picked up.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn open(label: &str, root: &Path, skip_plugins: bool) -> Result<DataSource> {
+        Self::open_with(label, root, skip_plugins, false)
+    }
+
+    /// [`DataSource::open`] that can ignore loose files other than plugins.
+    /// Fallout 4's own assets all ship in archives, while mod managers
+    /// (Vortex deploys Fallout 34 this way) put mods there as loose files, so
+    /// a reference "what Fallout 4 has" must not see them.
+    pub fn open_with(
+        label: &str,
+        root: &Path,
+        skip_plugins: bool,
+        archives_only: bool,
+    ) -> Result<DataSource> {
         let mut ds = DataSource {
             label: label.to_string(),
             root: root.to_path_buf(),
@@ -103,8 +117,11 @@ impl DataSource {
                 .to_ascii_lowercase();
             let rel = p.strip_prefix(root).unwrap_or(p);
             let depth = rel.components().count();
+            let plugin = matches!(ext.as_str(), "esp" | "esm" | "esl");
             if (ext == "ba2" || ext == "bsa") && depth == 1 {
                 archives.push(p.to_path_buf());
+            } else if archives_only && !(plugin && depth == 1) {
+                continue;
             } else if !(skip_plugins && matches!(ext.as_str(), "esp" | "esm" | "esl")) {
                 loose.push((
                     rel.to_string_lossy().to_string(),
@@ -311,6 +328,19 @@ pub fn read_mod_first_older(
 mod tests {
     use super::*;
     use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn archives_only_keeps_plugins_and_drops_loose_mods() {
+        let root = crate::testutil::tempdir();
+        std::fs::create_dir_all(root.join("materials")).unwrap();
+        std::fs::write(root.join("materials/a.bgsm"), "{}").unwrap();
+        std::fs::write(root.join("Fallout4.esm"), "x").unwrap();
+        let all = DataSource::open_with("fo4", &root, false, false).unwrap();
+        assert!(all.contains("materials/a.bgsm") && all.contains("fallout4.esm"));
+        let base = DataSource::open_with("fo4", &root, false, true).unwrap();
+        assert!(!base.contains("materials/a.bgsm"));
+        assert!(base.contains("fallout4.esm"));
+    }
 
     #[test]
     fn mod_copy_first_unless_this_run_wrote_it() {

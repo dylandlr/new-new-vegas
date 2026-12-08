@@ -2,7 +2,7 @@
 //!
 //! Fallout 76 materials (BGSM/BGEM versions 20-22) are physically based:
 //! `_l` holds smoothness (red) and ambient occlusion (green), `_r` holds the
-//! reflectance colour F0 (sRGB). Fallout 4 (BGSM/BGEM version 2) uses a
+//! reflectance F0 as plain values (mostly BC4; see `f0_image`). Fallout 4 (BGSM/BGEM version 2) uses a
 //! Phong-style model with one `_s` map: specular level in red, gloss in green.
 //!
 //! What this does per material:
@@ -110,11 +110,30 @@ fn f0_at(r: Option<&Image>, x: u32, y: u32) -> [f32; 3] {
     match r {
         Some(r) => {
             let p = r.get(x, y);
-            let c = |v: u8| dds::srgb_to_linear(v as f32 / 255.0).max(1.0 / 64.0);
+            let c = |v: u8| v as f32 / 255.0;
             [c(p[0]), c(p[1]), c(p[2])]
         }
         None => [0.04; 3],
     }
+}
+
+/// A decoded FO76 `_r` map as linear F0 x 255. Most `_r` maps are BC4,
+/// which has no sRGB form, and store F0 as plain values: the common
+/// dielectric byte is 10, 10/255 = 0.039, the textbook 0.04. Only a map
+/// whose format is labelled sRGB is linearised. `calibrate76` and
+/// `convert76` both read F0 through this, so its tables line up.
+pub fn f0_image(bytes: &[u8], img: Image) -> Image {
+    let srgb = dds::parse_header(bytes).is_ok_and(|h| h.format.is_srgb());
+    if !srgb {
+        return img;
+    }
+    let mut out = img;
+    for p in out.pixels_mut() {
+        for c in p.iter_mut().take(3) {
+            *c = (dds::srgb_to_linear(*c as f32 / 255.0) * 255.0).round() as u8;
+        }
+    }
+    out
 }
 
 /// Converted texture data for one material.
@@ -549,7 +568,10 @@ fn convert_one(
             let n_in = load(src, &m.normal_texture);
             let d_img = d_in.as_ref().map(|(_, b)| decode(b)).transpose()?;
             let l_img = l_in.as_ref().map(|(_, b)| decode(b)).transpose()?;
-            let r_img = r_in.as_ref().map(|(_, b)| decode(b)).transpose()?;
+            let r_img = r_in
+                .as_ref()
+                .map(|(_, b)| decode(b).map(|i| f0_image(b, i)))
+                .transpose()?;
             let n_img = n_in.as_ref().and_then(|(_, b)| profile_sample(b));
             for (t, label) in [(&l_in, "lighting (_l)"), (&r_in, "reflectance (_r)")] {
                 if t.is_none() {
@@ -836,6 +858,16 @@ mod tests {
     }
 
     #[test]
+    fn f0_is_read_plain_unless_the_map_is_labelled_srgb() {
+        let img = Image::filled(8, 8, [10, 10, 10, 255]);
+        let plain = Dds::encode(&img, Format::Bc1, MipFilter::Linear, false).unwrap();
+        assert_eq!(f0_image(&plain, img.clone()).get(0, 0)[0], 10);
+        let srgb = Dds::encode(&img, Format::Bc1Srgb, MipFilter::Linear, false).unwrap();
+        // sRGB 10/255 is 0.003 linear: byte 1.
+        assert_eq!(f0_image(&srgb, img).get(0, 0)[0], 1);
+    }
+
+    #[test]
     fn gloss_curves() {
         assert_eq!(gloss_from_smoothness(0.3, GlossCurve::Linear), 0.3);
         let g = |s| gloss_from_smoothness(s, GlossCurve::GgxToPhong);
@@ -902,7 +934,7 @@ mod tests {
         );
         let r = Image::from_fn(64, 64, |x, _| {
             if x < 32 {
-                [56, 56, 56, 255]
+                [10, 10, 10, 255]
             } else {
                 [240, 220, 190, 255]
             }
@@ -1060,7 +1092,7 @@ mod tests {
         put(
             &src_root,
             "textures/shared/barrel_r2.dds",
-            &tex(&Image::filled(16, 16, [56, 56, 56, 255])),
+            &tex(&Image::filled(16, 16, [10, 10, 10, 255])),
         );
         for (folder, r, smooth) in [("a", "barrel_r1", 1.0), ("b", "barrel_r2", 0.5)] {
             let mut m = Bgsm::new(20);

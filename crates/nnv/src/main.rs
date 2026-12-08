@@ -1152,7 +1152,7 @@ fn convert76_cmd(a: Convert76Args) -> Result<()> {
             .map(|p| -> Result<_> {
                 let c: calibrate76::Calibration = serde_json::from_slice(&std::fs::read(p)?)
                     .with_context(|| format!("reading {}", p.display()))?;
-                if c.gloss.x.is_empty() && c.spec.x.is_empty() {
+                if c.gloss.x.is_empty() && c.spec.x.is_empty() && c.spec_dielectric.x.is_empty() {
                     bail!("{} has empty tables", p.display());
                 }
                 Ok(std::sync::Arc::new(c))
@@ -1209,7 +1209,10 @@ fn calibrate76_cmd(a: Calibrate76Args) -> Result<()> {
         c.pairs.iter().filter(|p| p.duplicate).count()
     );
     if c.gloss_table_dropped {
-        eprintln!("gloss table did worse than gloss = smoothness held out: dropped");
+        eprintln!(
+            "gloss table did worse than gloss = smoothness held out (by more than {}): dropped",
+            calibrate76::DROP_MARGIN
+        );
     }
     show("gloss (fo76 smoothness -> fo4 gloss)", &c.gloss);
     show("spec (fo76 F0 -> fo4 specular)", &c.spec);

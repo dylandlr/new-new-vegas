@@ -313,6 +313,45 @@ pub fn sample_pair(
     out
 }
 
+/// Largest FO4 `specular_mult` a pair may have and still feed the
+/// specular fits.
+pub const MAX_SPEC_MULT: f32 = 2.0;
+/// How much worse (held-out median level error) the gloss table must do
+/// than gloss = smoothness to be dropped: the error's resampling noise is
+/// about 0.002, and a tie is no reason.
+pub const DROP_MARGIN: f32 = 0.005;
+
+/// A placeholder FO76 map: named "default..." (Default_l, Default_noise),
+/// or a uniform pure white or black image (red and green).
+fn placeholder(path: &str, img: &Image) -> bool {
+    if placeholder_name(path) {
+        return true;
+    }
+    let mut it = img.pixels();
+    let Some(first) = it.next().copied() else {
+        return false;
+    };
+    // Red and green: the channels every map here uses (two-channel
+    // formats decode blue as 0).
+    let extreme = first[..2].iter().all(|&c| c >= 250) || first[..2].iter().all(|&c| c <= 5);
+    extreme
+        && it.all(|p| {
+            p[..2]
+                .iter()
+                .zip(&first[..2])
+                .all(|(a, b)| a.abs_diff(*b) <= 2)
+        })
+}
+
+/// A map named "default..." (Default_l, Default_noise).
+fn placeholder_name(path: &str) -> bool {
+    path.rsplit(['\\', '/'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .starts_with("default")
+}
+
 /// Whether either side of the samples is (nearly) uniform.
 fn flat(v: &[(f32, f32)]) -> bool {
     let span = |f: fn(&(f32, f32)) -> f32| {
@@ -466,17 +505,53 @@ pub fn run(
             if r.is_none() && !m76.specular_texture.trim().is_empty() {
                 rep.notes.push("spec: fo76 _r missing".into());
             }
+            // Placeholder maps say nothing about the surface.
+            if l.as_ref()
+                .is_some_and(|i| placeholder(&m76.lighting_texture, i))
+            {
+                rep.notes.push("gloss: fo76 _l is a placeholder".into());
+            }
+            if r.as_ref()
+                .is_some_and(|i| placeholder(&m76.specular_texture, i))
+            {
+                rep.notes.push("spec: fo76 _r is a placeholder".into());
+            }
+            // convert76 writes multipliers of 1, so FO4 values far above 1
+            // are clamped to a level it can't tell from 1.
+            if m4.specular_mult > MAX_SPEC_MULT {
+                rep.notes.push(format!(
+                    "spec: fo4 specular_mult {} above {MAX_SPEC_MULT}",
+                    m4.specular_mult
+                ));
+            }
+            if m4.smoothness > 1.0 {
+                rep.notes
+                    .push(format!("gloss: fo4 smoothness {} above 1", m4.smoothness));
+            }
             if !m4.specular_enabled {
                 // A choice to have no specular; its gloss is then a default,
                 // not authored, so the whole pair stays out.
                 rep.skipped = Some("fo4 specular disabled".into());
                 return Some((rep, Samples::default()));
             }
-            let s = tex(fo4, &m4.smooth_spec_texture);
-            if s.is_none() && !m4.smooth_spec_texture.trim().is_empty() {
-                rep.skipped = Some("fo4 _s unreadable".into());
+            if m4.smooth_spec_texture.trim().is_empty() {
+                // What the engine uses without a map isn't known; reading it
+                // as white would invent values.
+                rep.skipped = Some("fo4 has no _s".into());
                 return Some((rep, Samples::default()));
             }
+            let s = tex(fo4, &m4.smooth_spec_texture);
+            let Some(s) = s else {
+                rep.skipped = Some("fo4 _s unreadable".into());
+                return Some((rep, Samples::default()));
+            };
+            // By name only: FO4 often pairs a uniform white `_s` with
+            // scalars that set the level.
+            if placeholder_name(&m4.smooth_spec_texture) {
+                rep.skipped = Some("fo4 _s is a placeholder".into());
+                return Some((rep, Samples::default()));
+            }
+            let s = Some(s);
             if l.is_none() && r.is_none() {
                 rep.skipped = Some("fo76 has neither _l nor _r".into());
                 return Some((rep, Samples::default()));
@@ -544,8 +619,9 @@ pub fn run(
             // a missing map reads as a default constant.
             let d_use = admit(rep.spec_d_corr, &dielectric)
                 && !vetoed("spec from smoothness:")
-                && !vetoed("gloss: fo76 _l missing")
-                && !vetoed("spec: fo76 _r missing");
+                && !vetoed("spec: fo4")
+                && !vetoed("gloss: fo76 _l")
+                && !vetoed("spec: fo76 _r");
             rep.gloss_used = g_use;
             rep.spec_used = s_use;
             rep.spec_d_used = d_use;
@@ -595,7 +671,8 @@ pub fn run(
     // Ship the table only where it beats the formula on materials it
     // wasn't fitted on.
     let gloss_table_dropped = eval.as_ref().is_some_and(|e| {
-        e.gloss_table.n > 0 && e.gloss_table.median_abs_err > e.gloss_formula.median_abs_err
+        e.gloss_table.n > 0
+            && e.gloss_table.median_abs_err > e.gloss_formula.median_abs_err + DROP_MARGIN
     });
     if gloss_table_dropped {
         gloss_table = Table::default();
@@ -944,6 +1021,12 @@ mod tests {
         let mut m4 = Bgsm::new(2);
         m4.specular_enabled = true;
         m4.smoothness = 0.6;
+        m4.smooth_spec_texture = "a_s.dds".into();
+        put(
+            &d4,
+            "textures/a_s.dds",
+            &dds(&Image::filled(64, 64, [128, 200, 0, 255])),
+        );
         put(
             &d4,
             "materials/a.bgsm",
@@ -1137,6 +1220,68 @@ mod tests {
         assert_eq!(c.pairs.iter().filter(|p| p.duplicate).count(), 4);
         let texels: u64 = c.gloss.n.iter().sum();
         assert_eq!(texels, (SIDE * SIDE) as u64);
+    }
+
+    /// Placeholder maps, a FO4 material without `_s`, and runaway scalars
+    /// stay out of the fits they would distort.
+    #[test]
+    fn placeholders_and_runaway_scalars_stay_out() {
+        let white = Image::filled(64, 64, [255, 255, 255, 255]);
+        let ramp = Image::from_fn(64, 64, |x, _| [(x * 4) as u8, (x * 4) as u8, 0, 255]);
+        assert!(placeholder("x\\banner_r.dds", &white));
+        assert!(placeholder("shared\\Default_l.dds", &ramp));
+        assert!(!placeholder("x\\crate_l.dds", &ramp));
+        assert!(!placeholder(
+            "x\\grey_s.dds",
+            &Image::filled(64, 64, [128, 128, 128, 255])
+        ));
+
+        let (d4, d76) = (crate::testutil::tempdir(), crate::testutil::tempdir());
+        put(&d76, "textures/ramp_l.dds", &dds(&ramp));
+        put(&d76, "textures/white_r.dds", &dds(&white));
+        put(&d4, "textures/ramp_s.dds", &dds(&ramp));
+        // (name, FO76 _r, FO4 _s, FO4 specular_mult)
+        for (name, r, s, mult) in [
+            ("banner", "white_r.dds", "ramp_s.dds", 1.0),
+            ("nos", "", "", 1.0),
+            ("hot", "", "ramp_s.dds", 10.0),
+        ] {
+            let mut m76 = Bgsm::new(22);
+            m76.lighting_texture = "ramp_l.dds".into();
+            m76.specular_texture = r.into();
+            m76.smoothness = 1.0;
+            put(
+                &d76,
+                &format!("materials/{name}.bgsm"),
+                &Material::Bgsm(Box::new(m76)).to_bytes(),
+            );
+            let mut m4 = Bgsm::new(2);
+            m4.smooth_spec_texture = s.into();
+            m4.specular_enabled = true;
+            m4.specular_mult = mult;
+            m4.smoothness = 1.0;
+            put(
+                &d4,
+                &format!("materials/{name}.bgsm"),
+                &Material::Bgsm(Box::new(m4)).to_bytes(),
+            );
+        }
+        let fo4 = DataSource::open("fo4", &d4, true).unwrap();
+        let fo76 = DataSource::open("fo76", &d76, true).unwrap();
+        let c = run(&fo4, &fo76, 0.3, usize::MAX, 1);
+        let get = |n: &str| c.pairs.iter().find(|p| p.material.contains(n)).unwrap();
+        let banner = get("banner");
+        assert!(
+            banner.gloss_used && !banner.spec_used && !banner.spec_d_used,
+            "{banner:#?}"
+        );
+        assert_eq!(get("nos").skipped.as_deref(), Some("fo4 has no _s"));
+        let hot = get("hot");
+        assert!(
+            hot.gloss_used && !hot.spec_used && !hot.spec_d_used,
+            "{hot:#?}"
+        );
+        assert!(c.spec.x.is_empty() && c.spec_dielectric.x.is_empty());
     }
 
     #[test]

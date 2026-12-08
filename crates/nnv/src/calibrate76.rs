@@ -4,7 +4,8 @@
 //! Fallout 76 kept many Fallout 4 assets under the same paths (the same
 //! geometry and UV layout, re-authored for physically based shading). For
 //! each material path present in both games this reads, per texel:
-//! - Fallout 76: F0 luminance from `_r` (linear) and smoothness from `_l`
+//! - Fallout 76: F0 luminance from `_r` (read as convert76 reads it,
+//!   `convert76::f0_image`) and smoothness from `_l`
 //!   red x the material's smoothness;
 //! - Fallout 4: specular = `_s` red x `specular_mult` and gloss = `_s` green
 //!   x `smoothness` (assumed: the BGSM scalars multiply the map channels;
@@ -177,7 +178,7 @@ pub fn sample_pair(
     for y in 0..SIDE {
         for x in 0..SIDE {
             let sm = l.as_ref().map_or(1.0, |l| l.get(x, y)[0] as f32 / 255.0) * fo76_smoothness;
-            let f0 = r.as_ref().map_or(0.04, |r| lum(r.get(x, y), true));
+            let f0 = r.as_ref().map_or(0.04, |r| lum(r.get(x, y), false));
             let (sr, sg) = s.as_ref().map_or((1.0, 1.0), |s| {
                 let p = s.get(x, y);
                 (p[0] as f32 / 255.0, p[1] as f32 / 255.0)
@@ -254,6 +255,14 @@ fn tex(src: &DataSource, path: &str) -> Option<Image> {
     profile::sample(&src.read(&paths::under_root(path, "textures")).ok()?, 128)
 }
 
+fn tex_f0(src: &DataSource, path: &str) -> Option<Image> {
+    if path.trim().is_empty() {
+        return None;
+    }
+    let b = src.read(&paths::under_root(path, "textures")).ok()?;
+    Some(crate::convert76::f0_image(&b, profile::sample(&b, 128)?))
+}
+
 fn diffuse_median(i: &Image) -> f32 {
     let i = i.resize(SIDE, SIDE);
     median(i.pixels().map(|p| lum(*p, true)).collect())
@@ -289,7 +298,7 @@ pub fn run(fo4: &DataSource, fo76: &DataSource, min_corr: f32, limit: usize) -> 
                 return Some((rep, Samples::default()));
             }
             let l = tex(fo76, &m76.lighting_texture);
-            let r = tex(fo76, &m76.specular_texture);
+            let r = tex_f0(fo76, &m76.specular_texture);
             let s = tex(fo4, &m4.smooth_spec_texture);
             if s.is_none() && !m4.smooth_spec_texture.trim().is_empty() {
                 rep.skipped = Some("fo4 _s unreadable".into());
@@ -326,13 +335,19 @@ pub fn run(fo4: &DataSource, fo76: &DataSource, min_corr: f32, limit: usize) -> 
         if rep.skipped.is_none() {
             let g_ok = rep.gloss_corr.is_some_and(|c| c >= min_corr);
             let s_ok = rep.spec_corr.is_some_and(|c| c >= min_corr);
-            // Flat maps have no correlation but still say where one level
-            // lands: use them when the map is uniform on both sides.
+            // A side that is uniform has no correlation, yet the pair still
+            // says what level the other side's values land on (FO4 often
+            // pairs a flat gloss map with a scalar). Layout can't be wrong
+            // when one side is uniform, so such pairs are used.
             let flat = |v: &[(f32, f32)]| {
-                let (a, b) = v.iter().fold((f32::MAX, f32::MIN), |(lo, hi), p| {
-                    (lo.min(p.0), hi.max(p.0))
-                });
-                b - a < 0.02
+                let span = |f: fn(&(f32, f32)) -> f32| {
+                    let (lo, hi) = v
+                        .iter()
+                        .map(f)
+                        .fold((f32::MAX, f32::MIN), |(lo, hi), x| (lo.min(x), hi.max(x)));
+                    hi - lo
+                };
+                span(|p| p.0) < 0.02 || span(|p| p.1) < 0.02
             };
             let g_use = g_ok || flat(&smp.gloss);
             let s_use = s_ok || flat(&smp.spec);
@@ -399,9 +414,9 @@ mod tests {
 
     #[test]
     fn sample_pair_reads_fo4_scalars_times_channels() {
-        // FO76: smoothness ramps with x; F0 constant 0.04 (sRGB ~ 56).
+        // FO76: smoothness ramps with x; F0 constant 0.04 (byte 10, stored plain).
         let l = Image::from_fn(SIDE, SIDE, |x, _| [(x * 4) as u8, 0, 0, 255]);
-        let r = Image::from_fn(SIDE, SIDE, |_, _| [56, 56, 56, 255]);
+        let r = Image::from_fn(SIDE, SIDE, |_, _| [10, 10, 10, 255]);
         // FO4: gloss channel ramps the same way, spec channel full.
         let s = Image::from_fn(SIDE, SIDE, |x, _| [255, (x * 4) as u8, 0, 255]);
         let mut m4 = Bgsm::new(2);
@@ -504,5 +519,40 @@ mod tests {
         // The JSON round-trips for convert76.
         let back: Calibration = serde_json::from_slice(&serde_json::to_vec(&c).unwrap()).unwrap();
         assert_eq!(back.gloss, c.gloss);
+    }
+
+    /// FO4 often pairs a uniform gloss map with a scalar. Such a pair has no
+    /// correlation but still says where the level lands, so it is used.
+    #[test]
+    fn a_uniform_fo4_gloss_map_still_feeds_the_fit() {
+        let (d4, d76) = (crate::testutil::tempdir(), crate::testutil::tempdir());
+        let ramp = Image::from_fn(128, 128, |x, _| [(x * 2) as u8, 0, 0, 255]);
+        let flat = Image::filled(128, 128, [255, 255, 0, 255]);
+        let mut m76 = Bgsm::new(22);
+        m76.lighting_texture = "a_l.dds".into();
+        m76.smoothness = 1.0;
+        put(
+            &d76,
+            "materials/a.bgsm",
+            &Material::Bgsm(Box::new(m76)).to_bytes(),
+        );
+        put(&d76, "textures/a_l.dds", &dds(&ramp));
+        let mut m4 = Bgsm::new(2);
+        m4.smooth_spec_texture = "a_s.dds".into();
+        m4.specular_enabled = true;
+        m4.smoothness = 0.6;
+        put(
+            &d4,
+            "materials/a.bgsm",
+            &Material::Bgsm(Box::new(m4)).to_bytes(),
+        );
+        put(&d4, "textures/a_s.dds", &dds(&flat));
+        let fo4 = DataSource::open("fo4", &d4, true).unwrap();
+        let fo76 = DataSource::open("fo76", &d76, true).unwrap();
+        let c = run(&fo4, &fo76, 0.3, usize::MAX);
+        assert!(c.pairs[0].gloss_used, "{:#?}", c.pairs);
+        for s in [0.1f32, 0.5, 0.9] {
+            assert!((c.gloss.at(s).unwrap() - 0.6).abs() < 0.02);
+        }
     }
 }

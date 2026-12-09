@@ -56,6 +56,18 @@ const SHAPE_TYPES: &[&str] = &[
     "BSDynamicTriShape",
 ];
 
+/// Nodes that bounds walk into but collision is never moved onto: their
+/// children start where an NiNode's do (they only add fields after).
+const WALK_ONLY_NODE_TYPES: &[&str] = &["NiSwitchNode", "NiBillboardNode", "NiLODNode"];
+
+/// NiAVObject flags bit 0: not drawn.
+fn hidden(nif: &Nif, i: usize) -> bool {
+    read_net_name(&nif.blocks[i], nif.bs_version(), nif.block_type(i))
+        .ok()
+        .and_then(|(_, at)| nif.blocks[i].get(at..at + 4))
+        .is_some_and(|f| f[0] & 1 != 0)
+}
+
 fn is_node(nif: &Nif, i: usize) -> bool {
     NODE_TYPES.contains(&nif.block_type(i))
 }
@@ -139,8 +151,11 @@ pub fn placed_bounds(nif: &Nif) -> Option<[f32; 6]> {
 /// shape's vertices through the transforms of the nodes above it and its
 /// own. A transform maps `v` to `t + s * R v` with `R` read row by row, the
 /// convention Mesh Converter uses to build collision (`world()` in its
-/// convert_models.py). Editor markers (shapes named `EditorMarker...`, not
-/// drawn in game) are left out. `None` when no shape has vertices.
+/// convert_models.py). Left out: editor markers (shapes named
+/// `EditorMarker...`), anything flagged hidden (damage-stage debris), and
+/// skinned shapes (drawn through their bones, not the node path). Switch
+/// and billboard nodes are walked into (every child of a switch counts).
+/// `None` when no shape is left.
 pub fn placed_vertex_bounds(nif: &Nif) -> Option<[f32; 6]> {
     type Affine = ([f32; 9], [f32; 3]);
     let shapes: std::collections::HashMap<usize, crate::geometry::TriShape> =
@@ -165,22 +180,29 @@ pub fn placed_vertex_bounds(nif: &Nif) -> Option<[f32; 6]> {
     let mut seen = vec![false; nif.blocks.len()];
     let identity: Affine = ([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], [0.0; 3]);
     let mut stack = vec![(root, identity)];
+    let walk = |i: usize| is_node(nif, i) || WALK_ONLY_NODE_TYPES.contains(&nif.block_type(i));
     while let Some((i, parent)) = stack.pop() {
         if std::mem::replace(&mut seen[i], true) {
             continue;
         }
+        if i != root && hidden(nif, i) {
+            continue;
+        }
         let (t, r, s) = transform(nif, i).ok()?;
         let world: Affine = (mul(&parent.0, &r.map(|x| x * s)), apply(&parent, t));
-        if is_node(nif, i) {
+        if walk(i) {
             for c in node_layout(nif, i).ok()?.children {
                 if c >= 0 && (c as usize) < nif.blocks.len() {
                     let c = c as usize;
-                    if is_node(nif, c) || SHAPE_TYPES.contains(&nif.block_type(c)) {
+                    if walk(c) || SHAPE_TYPES.contains(&nif.block_type(c)) {
                         stack.push((c, world));
                     }
                 }
             }
         } else if let Some(sh) = shapes.get(&i) {
+            if sh.is_skinned() {
+                continue;
+            }
             let name = read_net_name(&nif.blocks[i], nif.bs_version(), nif.block_type(i))
                 .ok()
                 .and_then(|(n, _)| nif.string(n))
@@ -607,6 +629,12 @@ mod tests {
         for k in 0..6 {
             assert!((t[k] - want[k]).abs() < 1e-3, "{k}: {t:?} vs {want:?}");
         }
+        // A hidden shape isn't drawn: the clock's only one leaves nothing.
+        let mut hid = n.clone();
+        let sh = crate::geometry::shapes(&hid)[0].0;
+        let (_, at) = read_net_name(&hid.blocks[sh], hid.bs_version(), hid.block_type(sh)).unwrap();
+        hid.blocks[sh][at] |= 1;
+        assert_eq!(placed_vertex_bounds(&hid), None);
         // The root itself stays put in children mode.
         assert_eq!(
             transform(&kids, root(&kids).unwrap()).unwrap(),

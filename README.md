@@ -31,7 +31,8 @@ This repository contains code only, never game files.
 | `nnv subdivide` | Adds polygons to meshes that got no replacement: rounds curved surfaces and rims, leaves flat faces and boxy shapes alone. |
 | `nnv tangents` | Rebuilds broken tangent frames (missing, zero, swapped or flipped), the usual cause of wrong normal-map lighting on converted meshes. Leaves good ones alone. Fallout 34's bitangents are mostly wrong, so expect it to rebuild most of its shapes. |
 | `nnv testcell` | Writes `NNVTestCell.esp`: one interior cell with even lighting where every changed mesh stands next to Fallout 34's original, for checking in game. |
-| `nnv apply` | Writes the replacements you accepted in the review table into the override mod, at the Fallout 34 paths they replace. Skips skinned meshes unless asked. Gives a replacement without collision the original's, when the sizes match. Keeps the original where the replacement would float or sink (its lowest point more than 10 units or 10% of the height off the original's, editor markers ignored) or be turned 90 degrees (long side on the other axis), modelled along another axis (lying flat where the original stands on edge, or the reverse), or more than 2x bigger or smaller (likely another object); the report says why and how far (`--no-fit-check` to write them anyway). Rotations are applied the way Mesh Converter applies them. |
+| `nnv ground` | Reads the heightmaps and exterior placements of a load order and writes, per mesh, where the terrain meets it in its own space (median over its untilted placements) for `apply --ground`. `--show <mesh>` prints each placement with the terrain height under it. |
+| `nnv apply` | Writes the replacements you accepted in the review table into the override mod, at the Fallout 34 paths they replace. Skips skinned meshes unless asked. Gives a replacement without collision the original's, when the sizes match. Keeps the original where the replacement would float or sink (its lowest point more than 10 units or 10% of the height off the original's, editor markers ignored) or be turned 90 degrees (long side on the other axis), modelled along another axis (lying flat where the original stands on edge, or the reverse), or more than 2x bigger or smaller (likely another object); the report says why and how far (`--no-fit-check` to write them anyway). Before keeping the original it tries to line a floating, sinking or turned replacement up: under a new `NNVAlign` node (Fallout 4 ignores a moved root; collision moves with the node, checked in game on the water tower), turned +90 or -90 degrees (whichever footprint overlaps the original's more) and centred, with its origin put at the ground under the original's placements (`--ground` from `nnv ground`, when the replacement is modelled standing on its origin) or else its lowest point on the original's (`--no-align` to keep the originals instead). Rotations are applied the way Mesh Converter applies them. |
 | `nnv ba2`, `nnv bsa` | List, extract and (BA2 only) pack archives. |
 | `nnv extract` | Copy listed files out of a whole data folder, whichever archive they are in. |
 | `nnv nif bounds`, `nnv nif shift` | Print a mesh's vertex bounds as placed (through its node transforms); move a mesh by an offset, at the root (collision moves with it; Fallout 4 ignores this on placed objects), with `--children` below it (collision stays), or with `--wrap` through a new `NNVAlign` node that takes the children and the collision (`--yaw` turns it about Z). For lining up replacements whose origin sits elsewhere than the original's. |
@@ -148,7 +149,10 @@ Not done:
 - Placement fixes. `nnv apply` warns when a replacement's size differs from
   the original by more than 1.5x, and `nnv testcell` flags a replacement
   whose lowest point sits higher or lower than the original's
-  (`bottom_shift`), but nothing moves the mesh for you yet.
+  (`bottom_shift`). `apply` lines up floating, sinking and turned
+  replacements (see its row above); the terrain rule is checked on one
+  mesh in game so far, and rotated parts of static collections aren't
+  measured.
 - AI upscaling quality. `nnv upscale` only runs the program you give it; the
   default arguments are Real-ESRGAN ncnn-vulkan's (`-i -o -n -s`), so check
   them against your upscaler's `--help`. Without one it uses bicubic.

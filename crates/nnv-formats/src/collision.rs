@@ -163,6 +163,19 @@ pub fn placed_bounds(nif: &Nif) -> Option<[f32; 6]> {
 /// and billboard nodes are walked into (every child of a switch counts).
 /// `None` when no shape is left.
 pub fn placed_vertex_bounds(nif: &Nif) -> Option<[f32; 6]> {
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for w in placed_vertices(nif)? {
+        for k in 0..3 {
+            lo[k] = lo[k].min(w[k]);
+            hi[k] = hi[k].max(w[k]);
+        }
+    }
+    (lo[0] <= hi[0]).then_some([lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]])
+}
+
+/// Every vertex as placed, by the same rules as [`placed_vertex_bounds`].
+/// `None` when a transform can't be read.
+pub fn placed_vertices(nif: &Nif) -> Option<Vec<[f32; 3]>> {
     type Affine = ([f32; 9], [f32; 3]);
     let shapes: std::collections::HashMap<usize, crate::geometry::TriShape> =
         crate::geometry::shapes(nif)
@@ -182,7 +195,7 @@ pub fn placed_vertex_bounds(nif: &Nif) -> Option<[f32; 6]> {
         [0, 1, 2].map(|r| t[r] + (0..3).map(|k| m[r * 3 + k] * v[k]).sum::<f32>())
     };
     let root = root(nif).ok()?;
-    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    let mut out = Vec::new();
     let mut seen = vec![false; nif.blocks.len()];
     let identity: Affine = ([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], [0.0; 3]);
     let mut stack = vec![(root, identity)];
@@ -216,16 +229,10 @@ pub fn placed_vertex_bounds(nif: &Nif) -> Option<[f32; 6]> {
             if name.to_ascii_lowercase().starts_with("editormarker") {
                 continue;
             }
-            for v in &sh.vertices {
-                let w = apply(&world, v.position);
-                for k in 0..3 {
-                    lo[k] = lo[k].min(w[k]);
-                    hi[k] = hi[k].max(w[k]);
-                }
-            }
+            out.extend(sh.vertices.iter().map(|v| apply(&world, v.position)));
         }
     }
-    (lo[0] <= hi[0]).then_some([lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]])
+    Some(out)
 }
 
 /// Add `d` to the root node's translation, which moves everything under

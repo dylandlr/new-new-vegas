@@ -108,6 +108,20 @@ enum Cmd {
     Testcell(TestcellArgs),
     /// Merge a language model's answers to review.jsonl into matches.csv.
     Review(ReviewArgs),
+    /// Measure where the terrain meets each placed model, in the model's
+    /// own space, from the exterior placements and heightmaps of a load
+    /// order (for `apply --ground`).
+    Ground {
+        /// Plugins in load order (e.g. FalloutNV.esm then GMMojave.esp).
+        #[arg(long = "plugin", required = true, num_args = 1..)]
+        plugins: Vec<PathBuf>,
+        /// Output JSON, by mesh path.
+        #[arg(long, default_value = "ground.json")]
+        out: PathBuf,
+        /// Also print these mesh paths' placements one by one.
+        #[arg(long)]
+        show: Vec<String>,
+    },
 }
 
 #[derive(Args)]
@@ -237,6 +251,15 @@ struct ApplyArgs {
     /// the report says why).
     #[arg(long)]
     no_fit_check: bool,
+    /// Keep the original where the replacement doesn't fit, without first
+    /// trying to line it up (shift, turn 90 degrees; collision moves too).
+    #[arg(long)]
+    no_align: bool,
+    /// `ground.json` from `nnv ground`: lines floating or sinking
+    /// replacements up with the terrain under the originals' placements
+    /// instead of with the originals' lowest points.
+    #[arg(long)]
+    ground: Option<PathBuf>,
     /// Report file.
     #[arg(long, default_value = "apply-report.csv")]
     report: PathBuf,
@@ -630,6 +653,7 @@ fn main() -> Result<()> {
         Cmd::Subdivide(a) => subdivide_cmd(a),
         Cmd::Tangents(a) => tangents_cmd(a),
         Cmd::Testcell(a) => testcell_cmd(a),
+        Cmd::Ground { plugins, out, show } => ground_cmd(&plugins, &out, &show),
         Cmd::Review(a) => {
             let dir = a.matches.parent().unwrap_or(Path::new("."));
             let jsonl = a.jsonl.unwrap_or_else(|| dir.join("matches.jsonl"));
@@ -936,6 +960,55 @@ fn open_source(
         }
     );
     Ok(ds)
+}
+
+fn ground_cmd(list: &[PathBuf], out: &Path, show: &[String]) -> Result<()> {
+    let plugins = load_plugins(list)?;
+    let mut t = nnv_formats::terrain::Terrain::default();
+    for p in list {
+        let name = p
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let bytes = std::fs::read(p).with_context(|| format!("reading {}", p.display()))?;
+        t.read(&name, &bytes)
+            .with_context(|| format!("terrain of {}", p.display()))?;
+    }
+    eprintln!(
+        "{} exterior references, {} cells with heightmaps",
+        t.refs.len(),
+        t.land.len()
+    );
+    let g = nnv_formats::terrain::ground(&plugins, &t);
+    let measured = g.values().filter(|x| x.samples > 0).count();
+    eprintln!("{} models placed outside, {measured} measured", g.len());
+    if !show.is_empty() {
+        let want: Vec<String> = show
+            .iter()
+            .map(|s| paths::under_root(s, "meshes"))
+            .collect();
+        let mut models: std::collections::HashMap<&esp::FormKey, &str> = Default::default();
+        for p in &plugins {
+            for o in &p.objects {
+                models.insert(&o.key, &o.model);
+            }
+        }
+        for (k, r) in &t.refs {
+            if let Some(m) = models.get(&r.base)
+                && want.iter().any(|w| w == m)
+            {
+                let h = t.height(&r.world, r.pos[0], r.pos[1]);
+                println!(
+                    "{m} ref {k} in {}: pos {:?} rot {:?} scale {} terrain {:?}",
+                    r.world, r.pos, r.rot, r.scale, h
+                );
+            }
+        }
+    }
+    let f = std::fs::File::create(out).with_context(|| out.display().to_string())?;
+    serde_json::to_writer_pretty(std::io::BufWriter::new(f), &g)?;
+    eprintln!("wrote {}", out.display());
+    Ok(())
 }
 
 fn load_plugins(list: &[PathBuf]) -> Result<Vec<esp::Plugin>> {
@@ -1494,7 +1567,21 @@ fn apply_cmd(a: ApplyArgs) -> Result<()> {
         fo76_meshes: fo76.as_ref(),
         fanmade: fan.iter().map(|s| (s.label.clone(), s)).collect(),
     };
-    let done = apply::run(&rows, &sources, &a.out, a.include_skinned, !a.no_fit_check);
+    let ground: Option<std::collections::BTreeMap<String, nnv_formats::terrain::Ground>> = a
+        .ground
+        .as_deref()
+        .map(|p| -> Result<_> {
+            let f = std::fs::File::open(p).with_context(|| p.display().to_string())?;
+            Ok(serde_json::from_reader(std::io::BufReader::new(f))?)
+        })
+        .transpose()?;
+    let opts = apply::Options {
+        include_skinned: a.include_skinned,
+        fit_check: !a.no_fit_check,
+        align: !a.no_align,
+        ground: ground.as_ref(),
+    };
+    let done = apply::run(&rows, &sources, &a.out, &opts);
     let mut w = csv::Writer::from_path(&a.report)?;
     w.write_record([
         "path",

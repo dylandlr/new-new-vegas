@@ -275,32 +275,61 @@ fn bounds(v: &[[f32; 3]]) -> Option<[f32; 6]> {
     (b[0] <= b[3]).then_some(b)
 }
 
+/// Points spread over a mesh's surface: its vertices, plus points on a
+/// barycentric grid over every triangle at about `step` apart (at most 16
+/// per edge), so large flat faces count as much as detailed corners.
+pub fn surface_points(v: &[[f32; 3]], tris: &[[u32; 3]], step: f32) -> Vec<[f32; 3]> {
+    let mut out = v.to_vec();
+    if step <= 0.0 {
+        return out;
+    }
+    for t in tris {
+        let [a, b, c] = t.map(|k| v[k as usize]);
+        let len = |p: [f32; 3], q: [f32; 3]| {
+            ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt()
+        };
+        let longest = len(a, b).max(len(b, c)).max(len(c, a));
+        let n = ((longest / step).ceil() as usize).clamp(1, 16);
+        if n < 2 {
+            continue;
+        }
+        for i in 0..=n {
+            for j in 0..=n - i {
+                let (u, w) = (i as f32 / n as f32, j as f32 / n as f32);
+                let z = (1.0 - u - w).max(0.0);
+                out.push([0, 1, 2].map(|k| a[k] * u + b[k] * w + c[k] * z));
+            }
+        }
+    }
+    out
+}
+
 /// How much of the original's volume the replacement fills and vice
 /// versa: intersection over union of the occupied cells of a 12 x 12 x 12
-/// grid over the original's bounds. Heights count, so a car's bonnet and
-/// boot tell front from back where the top-down outline can't.
-fn volume_iou(orig: &[[f32; 3]], new: &[[f32; 3]], frame: [f32; 6]) -> f32 {
+/// grid over both meshes' bounds together. Heights count, so a car's
+/// bonnet and boot tell front from back where the top-down outline can't.
+/// Give surface points (see [`surface_points`]), not bare vertices.
+fn volume_iou(orig: &[[f32; 3]], new: &[[f32; 3]]) -> f32 {
     const N: usize = 12;
     let n = N as f32;
+    let (Some(a), Some(b)) = (bounds(orig), bounds(new)) else {
+        return 0.0;
+    };
+    let frame = [0, 1, 2, 3, 4, 5].map(|k| {
+        if k < 3 {
+            a[k].min(b[k])
+        } else {
+            a[k].max(b[k])
+        }
+    });
     let cells = |v: &[[f32; 3]]| {
         let mut g = vec![false; N * N * N];
         for p in v {
-            let mut idx = [0usize; 3];
-            let mut inside = true;
-            for k in 0..3 {
+            let idx = [0, 1, 2].map(|k| {
                 let w = (frame[k + 3] - frame[k]).max(1e-3);
-                let x = (p[k] - frame[k]) / w * n;
-                // Points on the far edge belong to the last cell; a
-                // sliver past either edge (rounding) to the cell beside it.
-                if !(-0.5..n + 0.5).contains(&x) {
-                    inside = false;
-                    break;
-                }
-                idx[k] = x.clamp(0.0, n - 1.0) as usize;
-            }
-            if inside {
-                g[(idx[2] * N + idx[1]) * N + idx[0]] = true;
-            }
+                ((p[k] - frame[k]) / w * n).clamp(0.0, n - 1.0) as usize
+            });
+            g[(idx[2] * N + idx[1]) * N + idx[0]] = true;
         }
         g
     };
@@ -315,132 +344,183 @@ fn volume_iou(orig: &[[f32; 3]], new: &[[f32; 3]], frame: [f32; 6]) -> f32 {
 }
 
 /// Largest share of the original's height the lowest points may be moved
-/// by when no ground measurement says where the replacement belongs:
-/// beyond it the replacement is likely meant to be partly buried (or to
-/// stand on something) and the original is kept.
+/// by when no ground measurement says where the replacement belongs,
+/// unless the tops then line up too or the replacement stands on its
+/// origin: beyond it the replacement may be meant to be partly buried.
 pub const MAX_LOWEST_SHIFT_SHARE: f32 = 0.25;
 /// Units the lowest points may always be moved by (small clutter floating
 /// a hand's width above a table).
 pub const MAX_LOWEST_SHIFT: f32 = 32.0;
+/// How much better (overlap) a half turn must score than none before a
+/// replacement that isn't turned 90 degrees is turned round.
+pub const HALF_TURN_MARGIN: f32 = 0.05;
 
-/// Where the ground sits in a replacement's own space: measured from its
-/// own game's placements when there are some, else its origin when it is
-/// modelled standing on it (lowest point between 15% of its height below
-/// the origin and 2% above).
-fn own_ground(b: [f32; 6], measured: Option<&Ground>) -> Option<(f32, &'static str)> {
-    if let Some(g) = measured.filter(|g| g.samples > 0) {
-        return Some((g.median, "its own placements"));
-    }
+/// Whether a mesh stands on its origin: lowest point between 15% of its
+/// height below the origin and 2% above.
+fn on_origin(b: [f32; 6]) -> bool {
     let h = b[5] - b[2];
-    (-0.15 * h..=0.02 * h)
-        .contains(&b[2])
-        .then_some((0.0, "its origin"))
+    (-0.15 * h..=0.02 * h).contains(&b[2])
+}
+
+/// A measured ground that fits a mesh: inside its lower half, or up to 5%
+/// of its height below its lowest point (a mesh resting on a slope).
+fn usable(g: Option<&Ground>, b: [f32; 6]) -> Option<&Ground> {
+    let h = b[5] - b[2];
+    g.filter(|g| g.samples > 0 && (b[2] - 0.05 * h..=b[2] + 0.5 * h).contains(&g.median))
+}
+
+/// What `align` is told about a row besides the two meshes.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Hints<'a> {
+    /// Where the terrain meets the original in its own space.
+    pub ground: Option<&'a Ground>,
+    /// Where it meets the replacement, over its own game's placements.
+    pub candidate_ground: Option<&'a Ground>,
+    /// Line the lowest points up whatever the ground says (vehicles: the
+    /// wheels touch the road, wherever the terrain under the middle is).
+    pub lowest_points: bool,
 }
 
 /// A shift and turn that make the replacement stand where the original
-/// does, for one that floats, sinks or is turned 90 degrees; `None` when
-/// it fits already or can't be fixed this way (another size or axis, or a
-/// large shift nothing measured backs).
+/// does, for one that floats, sinks or is turned 90 degrees. `Err` says
+/// why it can't be done (another size or axis, nothing to fix, or a large
+/// shift nothing backs). Meshes are (vertices, triangles) as placed.
 ///
-/// - Turned: of +90 and -90 degrees, the one whose volume overlaps the
-///   original's more (see [`volume_iou`]); the footprints are then centred.
-/// - Floating or sinking: with `ground` (where the terrain meets the
-///   original in its own space, over its placements) and the replacement's
-///   own ground (see [`own_ground`]; `candidate_ground` is measured over
-///   the replacement's own game), the replacement's ground goes to the
-///   original's: an original sunk into the terrain by design doesn't sink
-///   the replacement with it, and one meant to be partly buried stays so.
-///   Otherwise the lowest points are lined up, up to [`MAX_LOWEST_SHIFT`]
-///   units or [`MAX_LOWEST_SHIFT_SHARE`] of the original's height.
-///   Footprints more than [`MAX_CENTRE_OFFSET_SHARE`] apart are centred.
+/// - Height: with the original's ground measured (`hints.ground`, terrain
+///   under its placements) and the replacement's (its own game's
+///   placements, else its origin when it stands on it), the grounds are
+///   put together: an original sunk into the terrain by design doesn't
+///   sink the replacement, and one meant to be partly buried stays so.
+///   A measured ground must fit its mesh (see [`usable`]). Otherwise (and
+///   always for `lowest_points`) the lowest points are lined up, up to
+///   [`MAX_LOWEST_SHIFT`] units or [`MAX_LOWEST_SHIFT_SHARE`] of the
+///   height, or further when the tops then line up within 10% of the
+///   height or the replacement stands on its origin.
+/// - Turn: a turned replacement gets +90 or -90 degrees, the other a half
+///   turn when that fits clearly better ([`HALF_TURN_MARGIN`]); scored by
+///   [`volume_iou`] where the replacement will stand.
+/// - Footprints are centred when turned or more than
+///   [`MAX_CENTRE_OFFSET_SHARE`] apart.
 pub fn align(
-    orig: &[[f32; 3]],
-    new: &[[f32; 3]],
-    ground: Option<&Ground>,
-    candidate_ground: Option<&Ground>,
-) -> Option<Alignment> {
-    let (ob, nb) = (bounds(orig)?, bounds(new)?);
-    if shape_misfit(ob, nb).is_some() {
-        return None;
+    orig: (&[[f32; 3]], &[[u32; 3]]),
+    new: (&[[f32; 3]], &[[u32; 3]]),
+    hints: Hints,
+) -> std::result::Result<Alignment, String> {
+    let (ob, nb) = match (bounds(orig.0), bounds(new.0)) {
+        (Some(o), Some(n)) => (o, n),
+        _ => return Err("no vertices".into()),
+    };
+    if let Some(why) = shape_misfit(ob, nb) {
+        return Err(why);
     }
     let turned = turn_misfit(ob, nb).is_some();
     let sinks = bottom_misfit(ob, nb).is_some();
     if !turned && !sinks {
-        return None;
+        return Err("it fits already".into());
     }
+    let oh = ob[5] - ob[2];
+    let nh = nb[5] - nb[2];
     let mut how = Vec::new();
-    let mut yaw = 0.0;
-    let mut tied = false;
-    if turned {
-        let score = |y: f32| {
-            let v: Vec<[f32; 3]> = new.iter().map(|p| turn(*p, y)).collect();
-            let b = bounds(&v).expect("non-empty");
-            let c = [
-                (ob[0] + ob[3] - b[0] - b[3]) / 2.0,
-                (ob[1] + ob[4] - b[1] - b[4]) / 2.0,
-                ob[2] - b[2],
-            ];
-            let v: Vec<[f32; 3]> = v
-                .iter()
-                .map(|p| [p[0] + c[0], p[1] + c[1], p[2] + c[2]])
-                .collect();
-            volume_iou(orig, &v, ob)
-        };
-        let (plus, minus) = (score(90.0), score(-90.0));
-        yaw = if minus > plus { -90.0 } else { 90.0 };
-        tied = (plus - minus).abs() < 0.02;
-        how.push(format!(
-            "turned {yaw:+.0} degrees (overlap {:.2} against {:.2} the other way)",
-            plus.max(minus),
-            plus.min(minus)
-        ));
-    }
-    let rotated: Vec<[f32; 3]> = new.iter().map(|p| turn(*p, yaw)).collect();
-    let rb = bounds(&rotated)?;
-    let mut d = [0.0f32; 3];
-    let centre = |k: usize| (ob[k] + ob[k + 3] - rb[k] - rb[k + 3]) / 2.0;
-    let apart = centre(0).hypot(centre(1));
-    let size = (ob[3] - ob[0]).max(ob[4] - ob[1]);
-    if turned || apart > MAX_CENTRE_OFFSET_SHARE * size {
-        d[0] = centre(0);
-        d[1] = centre(1);
-        if apart > 0.5 {
-            how.push(format!("footprint centred ({apart:.0} units)"));
-        }
-    }
+    // Height first: a turn about Z doesn't change it.
+    let mut dz = 0.0;
     if sinks {
-        let oh = ob[5] - ob[2];
-        let theirs =
-            ground.filter(|g| g.samples > 0 && (ob[2]..=ob[2] + 0.5 * oh).contains(&g.median));
-        match theirs.zip(own_ground(rb, candidate_ground)) {
-            Some((g, (mine, from))) => {
-                d[2] = g.median - mine;
+        let theirs = usable(hints.ground, ob);
+        let mine = match usable(hints.candidate_ground, nb) {
+            Some(g) => Some((g.median, "its own placements")),
+            None => on_origin(nb).then_some((0.0, "its origin")),
+        };
+        match theirs.zip(mine).filter(|_| !hints.lowest_points) {
+            Some((g, (m, from))) => {
+                dz = g.median - m;
                 how.push(format!(
                     "ground lined up: the original's at {:.1} ({} placements, middle half {:.1} to {:.1}), \
-                     the replacement's at {mine:.1} (from {from})",
+                     the replacement's at {m:.1} (from {from})",
                     g.median, g.samples, g.p25, g.p75
                 ));
             }
             None => {
-                let dz = ob[2] - rb[2];
-                if dz.abs() > MAX_LOWEST_SHIFT.max(MAX_LOWEST_SHIFT_SHARE * oh) {
-                    return None;
+                dz = ob[2] - nb[2];
+                let why = if hints.lowest_points {
+                    "a vehicle"
+                } else if theirs.is_none() {
+                    "no usable ground under the original"
+                } else {
+                    "no usable ground for the replacement"
+                };
+                let tops = ((nb[5] + dz) - ob[5]).abs() <= 0.1 * oh;
+                if dz.abs() > MAX_LOWEST_SHIFT.max(MAX_LOWEST_SHIFT_SHARE * oh)
+                    && !tops
+                    && !on_origin(nb)
+                {
+                    return Err(format!(
+                        "lining up the lowest points would move it {dz:+.0} units ({why}), \
+                         more than {:.0} with neither the tops lining up nor the replacement \
+                         standing on its origin",
+                        MAX_LOWEST_SHIFT.max(MAX_LOWEST_SHIFT_SHARE * oh)
+                    ));
                 }
-                d[2] = dz;
-                how.push(format!(
-                    "lowest points lined up ({dz:+.1}; no ground measured)"
-                ));
+                how.push(format!("lowest points lined up ({dz:+.1}; {why})"));
             }
         }
     }
-    if tied {
+    let step = (oh.max(ob[3] - ob[0]).max(ob[4] - ob[1])) / 24.0;
+    let op = surface_points(orig.0, orig.1, step);
+    let np = surface_points(new.0, new.1, step.max(nh / 1e4));
+    // Where the replacement lands for a given turn: centred on the
+    // original's footprint (when turned or far apart) and raised by dz.
+    let place = |y: f32| -> ([f32; 3], Vec<[f32; 3]>) {
+        let v: Vec<[f32; 3]> = np.iter().map(|p| turn(*p, y)).collect();
+        let b = bounds(&v).unwrap_or(nb);
+        let c = [
+            (ob[0] + ob[3] - b[0] - b[3]) / 2.0,
+            (ob[1] + ob[4] - b[1] - b[4]) / 2.0,
+        ];
+        let size = (ob[3] - ob[0]).max(ob[4] - ob[1]);
+        let d = if y != 0.0 || c[0].hypot(c[1]) > MAX_CENTRE_OFFSET_SHARE * size {
+            [c[0], c[1], dz]
+        } else {
+            [0.0, 0.0, dz]
+        };
+        let moved = v
+            .iter()
+            .map(|p| [p[0] + d[0], p[1] + d[1], p[2] + d[2]])
+            .collect();
+        (d, moved)
+    };
+    let (a, b) = if turned { (90.0, -90.0) } else { (0.0, 180.0) };
+    let (sa, sb) = (volume_iou(&op, &place(a).1), volume_iou(&op, &place(b).1));
+    let yaw = if turned {
+        if sb > sa { b } else { a }
+    } else if sb > sa + HALF_TURN_MARGIN {
+        b
+    } else {
+        a
+    };
+    if turned || yaw != 0.0 {
+        how.push(format!(
+            "turned {yaw:+.0} degrees (overlap {:.2} against {:.2} the other way)",
+            sa.max(sb),
+            sa.min(sb)
+        ));
+    }
+    let (d, _) = place(yaw);
+    if d[0].hypot(d[1]) > 0.5 {
+        how.push(format!("footprint centred ({:.0} units)", d[0].hypot(d[1])));
+    }
+    if turned && (sa - sb).abs() < 0.02 {
         how.push("front and back can't be told apart: check which way it faces in game".into());
     }
-    Some(Alignment {
+    Ok(Alignment {
         d,
         yaw,
         how: how.join(", "),
     })
+}
+
+/// Vehicles stand on their wheels: their lowest points are lined up
+/// rather than their grounds (the terrain under a car's middle says little).
+fn is_vehicle(path: &str) -> bool {
+    path.contains("/vehicles/")
 }
 
 /// How `run` treats replacements.
@@ -560,33 +640,40 @@ fn apply_one(
         && let Some(nb) = collision::placed_vertex_bounds(&n)
         && let Some(why) = misfit(o, nb)
     {
-        let ground = opts.ground.and_then(|g| g.get(&d.path));
-        let fixed = if opts.align
-            && shape_misfit(o, nb).is_none()
-            && let Some(ov) = original.as_ref().and_then(collision::placed_vertices)
-            && let Some(nv) = collision::placed_vertices(&n)
-            && let Some(al) = align(
-                &ov,
-                &nv,
-                ground,
-                opts.candidate_ground.and_then(|g| g.get(&d.candidate)),
-            ) {
-            let mut m = n.clone();
-            let (sn, cs) = al.yaw.to_radians().sin_cos();
-            let r = [cs, -sn, 0.0, sn, cs, 0.0, 0.0, 0.0, 1.0];
-            let mb = collision::wrap_children(&mut m, al.d, r)
-                .ok()
-                .and_then(|_| collision::placed_vertex_bounds(&m));
-            match mb.map(|mb| shape_misfit(o, mb).or_else(|| turn_misfit(o, mb))) {
-                Some(None) => Some((m, al)),
-                _ => None,
-            }
+        let fixed = if !opts.align {
+            Err("lining up is off".to_string())
         } else {
-            None
+            let hints = Hints {
+                ground: opts.ground.and_then(|g| g.get(&d.path)),
+                candidate_ground: opts.candidate_ground.and_then(|g| g.get(&d.candidate)),
+                lowest_points: is_vehicle(&d.path),
+            };
+            original
+                .as_ref()
+                .and_then(collision::placed_mesh)
+                .zip(collision::placed_mesh(&n))
+                .ok_or_else(|| "a transform can't be read".to_string())
+                .and_then(|(o, m)| align((&o.0, &o.1), (&m.0, &m.1), hints))
+                .and_then(|al| {
+                    let mut m = n.clone();
+                    let (sn, cs) = al.yaw.to_radians().sin_cos();
+                    let r = [cs, -sn, 0.0, sn, cs, 0.0, 0.0, 0.0, 1.0];
+                    collision::wrap_children(&mut m, al.d, r).map_err(|e| reason(&e))?;
+                    let mb = collision::placed_vertex_bounds(&m)
+                        .ok_or_else(|| "no bounds after lining up".to_string())?;
+                    match shape_misfit(o, mb).or_else(|| turn_misfit(o, mb)) {
+                        Some(still) => Err(format!("after lining up: {still}")),
+                        None => Ok((m, al)),
+                    }
+                })
         };
-        let Some((m, al)) = fixed else {
-            a.warnings.push(format!("kept the original: {why}"));
-            return Ok(());
+        let (m, al) = match fixed {
+            Ok(x) => x,
+            Err(no) => {
+                a.warnings
+                    .push(format!("kept the original: {why} (not lined up: {no})"));
+                return Ok(());
+            }
         };
         a.warnings.push(format!(
             "lined up ({why}): {}; walk around it in game",
@@ -649,6 +736,22 @@ fn apply_one(
             },
         };
         a.warnings.push(msg);
+    }
+    if let Some(o) = original.as_ref() {
+        let mut m = nif::Nif::parse(&bytes)?;
+        match collision::carry_markers(o, &mut m) {
+            Ok(0) => {}
+            Ok(k) => {
+                bytes = m.to_bytes();
+                a.warnings.push(format!(
+                    "{k} furniture marker set(s) copied from the original: sit on it in game"
+                ));
+            }
+            Err(e) => a.warnings.push(format!(
+                "the original's furniture markers can't be copied: {}",
+                reason(&e)
+            )),
+        }
     }
     write(out, &d.path, &bytes)?;
     a.written.push(d.path.clone());
@@ -863,57 +966,87 @@ mod tests {
         v
     }
 
+    fn al(
+        o: &[[f32; 3]],
+        n: &[[f32; 3]],
+        ground: Option<&Ground>,
+        candidate_ground: Option<&Ground>,
+    ) -> std::result::Result<Alignment, String> {
+        let hints = Hints {
+            ground,
+            candidate_ground,
+            lowest_points: false,
+        };
+        align((o, &[]), (n, &[]), hints)
+    }
+
+    fn at(median: f32) -> Ground {
+        Ground {
+            samples: 12,
+            skipped: 1,
+            median,
+            p25: median - 2.0,
+            p75: median + 2.0,
+        }
+    }
+
     #[test]
     fn sunk_replacements_stand_on_the_ground_under_the_original() {
         // The water tower: NV's is centred on its origin with footings
         // 291 below the terrain; FO4's stands on its origin.
         let nv = boxy([-300.0, -300.0, -1009.5], [300.0, 300.0, 1009.5]);
         let fo4 = boxy([-280.0, -280.0, -57.3], [280.0, 280.0, 2011.0]);
-        let g = nnv_formats::terrain::Ground {
-            samples: 12,
-            skipped: 1,
-            median: -718.0,
-            p25: -720.0,
-            p75: -716.0,
-        };
-        let a = align(&nv, &fo4, Some(&g), None).unwrap();
+        let g = at(-718.0);
+        let a = al(&nv, &fo4, Some(&g), None).unwrap();
         assert_eq!((a.d, a.yaw), ([0.0, 0.0, -718.0], 0.0), "{a:?}");
         assert!(a.how.contains("from its origin"), "{}", a.how);
         // Measured over FO4's own placements: 40 units of it are meant to
         // be under the terrain.
-        let own = nnv_formats::terrain::Ground {
-            median: 40.0,
-            ..g.clone()
-        };
-        let a = align(&nv, &fo4, Some(&g), Some(&own)).unwrap();
+        let a = al(&nv, &fo4, Some(&g), Some(&at(40.0))).unwrap();
         assert_eq!(a.d, [0.0, 0.0, -758.0], "{a:?}");
         assert!(a.how.contains("its own placements"), "{}", a.how);
-        // No terrain data: lining up the lowest points would move it 952
-        // units, too far to trust.
-        assert_eq!(align(&nv, &fo4, None, None), None);
-        // Terrain above the original's middle (placed on a rooftop, say):
-        // not believed either.
-        let roof = nnv_formats::terrain::Ground {
-            median: 200.0,
-            ..g.clone()
-        };
-        assert_eq!(align(&nv, &fo4, Some(&roof), None), None);
-        // A replacement not modelled on its origin, 490 units off (under
-        // a quarter of the height): lowest points.
-        let hung = boxy([-280.0, -280.0, -1500.0], [280.0, 280.0, 568.0]);
-        let a = align(&nv, &hung, Some(&g), None).unwrap();
-        assert!((a.d[2] - 490.5).abs() < 1e-3, "{a:?}");
-        assert!(a.how.contains("no ground measured"), "{}", a.how);
-        // Already fits: nothing to do. Another size: can't be fixed.
-        assert_eq!(align(&nv, &nv, Some(&g), None), None);
-        assert_eq!(
-            align(&nv, &boxy([-30.0; 3], [30.0; 3]), Some(&g), None),
-            None
+        // FO4's own ground off its lower half (a bucket mostly placed on
+        // furniture, rubble measured where the heightmap is above the
+        // street): not believed; its origin is used.
+        let a = al(&nv, &fo4, Some(&g), Some(&at(1500.0))).unwrap();
+        assert_eq!(a.d[2], -718.0, "{a:?}");
+        // The original's ground a hair below its lowest point (a car on a
+        // slope): still used.
+        let low = at(-1012.0);
+        assert_eq!(al(&nv, &fo4, Some(&low), None).unwrap().d[2], -1012.0);
+        // No terrain data, but the replacement stands on its origin: the
+        // lowest points, however far.
+        let a = al(&nv, &fo4, None, None).unwrap();
+        assert!((a.d[2] + 952.2).abs() < 1e-3, "{a:?}");
+        assert!(
+            a.how.contains("no usable ground under the original"),
+            "{}",
+            a.how
         );
+        // Neither on its origin nor measured, 590 units off, tops apart:
+        // too far.
+        let hung = boxy([-280.0, -280.0, -1600.0], [280.0, 280.0, 1200.0]);
+        let e = al(&nv, &hung, None, None).unwrap_err();
+        assert!(e.contains("more than 505"), "{e}");
+        // ... unless the tops line up too (a same-height mesh around
+        // another origin).
+        let same = boxy([-280.0, -280.0, -1500.0], [280.0, 280.0, 519.0]);
+        assert!((al(&nv, &same, None, None).unwrap().d[2] - 490.5).abs() < 1e-3);
+        // A vehicle: lowest points whatever the ground says.
+        let hints = Hints {
+            ground: Some(&g),
+            candidate_ground: None,
+            lowest_points: true,
+        };
+        let a = align((&nv, &[]), (&fo4, &[]), hints).unwrap();
+        assert!((a.d[2] + 952.2).abs() < 1e-3, "{a:?}");
+        // Already fits: nothing to do. Another size: can't be fixed.
+        assert!(al(&nv, &nv, Some(&g), None).is_err());
+        assert!(al(&nv, &boxy([-30.0; 3], [30.0; 3]), Some(&g), None).is_err());
     }
 
     #[test]
-    fn turned_replacements_are_turned_back_the_way_their_footprint_fits() {
+    fn turned_replacements_are_turned_back_the_way_they_fit() {
         // An L-shaped footprint: a long bar along X with a foot at +X, +Y.
         let mut orig = boxy([-100.0, -20.0, 0.0], [100.0, 20.0, 50.0]);
         orig.extend(boxy([60.0, 20.0, 0.0], [100.0, 60.0, 50.0]));
@@ -926,7 +1059,7 @@ mod tests {
                 [t[0] + 30.0, t[1], t[2]]
             })
             .collect();
-        let a = align(&orig, &new, None, None).unwrap();
+        let a = al(&orig, &new, None, None).unwrap();
         assert_eq!(a.yaw, 90.0, "{a:?}");
         assert!(!a.how.contains("front and back"), "{}", a.how);
         let back: Vec<[f32; 3]> = new
@@ -942,10 +1075,10 @@ mod tests {
         }
         // Turned +90 instead: -90 fixes it.
         let new: Vec<[f32; 3]> = orig.iter().map(|p| turn(*p, 90.0)).collect();
-        assert_eq!(align(&orig, &new, None, None).unwrap().yaw, -90.0);
+        assert_eq!(al(&orig, &new, None, None).unwrap().yaw, -90.0);
         // A plain bar can't tell +90 from -90: said so.
         let bar = boxy([-100.0, -20.0, 0.0], [100.0, 20.0, 50.0]);
-        let a = align(
+        let a = al(
             &bar,
             &boxy([-20.0, -100.0, 0.0], [20.0, 100.0, 50.0]),
             None,
@@ -958,9 +1091,35 @@ mod tests {
         let mut car = boxy([-100.0, -20.0, 0.0], [100.0, 20.0, 20.0]);
         car.extend(boxy([-80.0, -20.0, 20.0], [0.0, 20.0, 50.0]));
         let new: Vec<[f32; 3]> = car.iter().map(|p| turn(*p, 90.0)).collect();
-        let a = align(&car, &new, None, None).unwrap();
+        let a = al(&car, &new, None, None).unwrap();
         assert_eq!(a.yaw, -90.0, "{a:?}");
         assert!(!a.how.contains("front and back"), "{}", a.how);
+        // Floating and facing the wall: turned round as well.
+        let lifted: Vec<[f32; 3]> = car
+            .iter()
+            .map(|p| {
+                let t = turn(*p, 180.0);
+                [t[0], t[1], t[2] + 40.0]
+            })
+            .collect();
+        let a = al(&car, &lifted, None, None).unwrap();
+        assert_eq!((a.yaw, a.d[2]), (180.0, -40.0), "{a:?}");
+        // A symmetric box floating: no half turn.
+        let up: Vec<[f32; 3]> = bar.iter().map(|p| [p[0], p[1], p[2] + 40.0]).collect();
+        assert_eq!(al(&bar, &up, None, None).unwrap().yaw, 0.0);
+    }
+
+    #[test]
+    fn surface_points_cover_large_faces() {
+        let v = [[0.0, 0.0, 0.0], [100.0, 0.0, 0.0], [0.0, 100.0, 0.0]];
+        let p = surface_points(&v, &[[0, 1, 2]], 10.0);
+        // Longest edge 141 at 10 apart: 15 steps, a 16-row triangle grid.
+        assert_eq!(p.len(), 3 + 16 * 17 / 2);
+        assert!(
+            p.iter()
+                .all(|q| q[0] >= 0.0 && q[1] >= 0.0 && q[0] + q[1] <= 100.0 + 1e-3)
+        );
+        assert_eq!(surface_points(&v, &[[0, 1, 2]], 1000.0).len(), 3);
     }
 
     /// A replacement modelled 20 units up is written lined up: under a new

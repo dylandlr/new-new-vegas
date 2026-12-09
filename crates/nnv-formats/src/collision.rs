@@ -264,6 +264,58 @@ pub fn shift_children(nif: &mut Nif, d: [f32; 3]) -> Result<()> {
     Ok(())
 }
 
+/// Move everything under the root, collision included, by `t + R v`
+/// (`R` row by row, as in [`placed_vertex_bounds`]): a new node named
+/// `NNVAlign` with that transform takes the root's children and its
+/// collision object, and becomes the root's only child. The root keeps its
+/// own transform, extra data (BSXFlags) and controllers. Fallout 4 ignores
+/// a placed object's root translation (seen in game), which is why the
+/// root itself isn't moved. Returns the new node's index.
+pub fn wrap_children(nif: &mut Nif, t: [f32; 3], r: [f32; 9]) -> Result<usize> {
+    let root = root(nif)?;
+    let l = node_layout(nif, root)?;
+    let bs = nif.bs_version();
+    let flags = {
+        let (_, after_net) = read_net_name(&nif.blocks[root], bs, nif.block_type(root))?;
+        read_i32(&nif.blocks[root], after_net)? as u32
+    };
+    let coll = read_i32(&nif.blocks[root], l.collision)?;
+    let name = nif.strings.len() as u32;
+    nif.strings.push("NNVAlign".into());
+    let mut w = Writer::new();
+    w.u32(name).u32(0).i32(-1);
+    w.u32(flags);
+    for v in t {
+        w.f32(v);
+    }
+    for v in r {
+        w.f32(v);
+    }
+    w.f32(1.0).i32(coll);
+    w.u32(l.children.len() as u32);
+    for &c in &l.children {
+        w.i32(c);
+    }
+    let node = add_block(nif, "NiNode", w.into_inner());
+    // The root: no collision, one child.
+    let b = &mut nif.blocks[root];
+    b[l.collision..l.collision + 4].copy_from_slice(&(-1i32).to_le_bytes());
+    let kids = l.collision + 4;
+    let end = kids + 4 + 4 * l.children.len();
+    let mut new_kids = Vec::with_capacity(8);
+    new_kids.extend_from_slice(&1u32.to_le_bytes());
+    new_kids.extend_from_slice(&(node as i32).to_le_bytes());
+    b.splice(kids..end, new_kids);
+    // The collision object's target is its owner.
+    if coll >= 0 && (coll as usize) < nif.blocks.len() {
+        let o = &mut nif.blocks[coll as usize];
+        if o.len() >= 4 {
+            o[0..4].copy_from_slice(&(node as i32).to_le_bytes());
+        }
+    }
+    Ok(node)
+}
+
 fn shift_block(nif: &mut Nif, i: usize, at: usize, d: [f32; 3]) -> Result<()> {
     let b = &mut nif.blocks[i];
     if b.len() < at + 12 {
@@ -641,6 +693,35 @@ mod tests {
         let (_, at) = read_net_name(&hid.blocks[sh], hid.bs_version(), hid.block_type(sh)).unwrap();
         hid.blocks[sh][at] |= 1;
         assert_eq!(placed_vertex_bounds(&hid), None);
+        // Wrapped: bounds move, collision follows to the new node.
+        let mut wrapped = n.clone();
+        let node = wrap_children(
+            &mut wrapped,
+            [0.0, 0.0, -7.0],
+            [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        )
+        .unwrap();
+        let back = Nif::parse(&wrapped.to_bytes()).unwrap();
+        let wb = placed_vertex_bounds(&back).unwrap();
+        assert!((wb[2] - b[2] + 7.0).abs() < 1e-3, "{wb:?}");
+        let r0 = root(&back).unwrap();
+        assert_eq!(node_layout(&back, r0).unwrap().children, vec![node as i32]);
+        let rl = node_layout(&back, r0).unwrap();
+        assert_eq!(read_i32(&back.blocks[r0], rl.collision).unwrap(), -1);
+        let nl = node_layout(&back, node).unwrap();
+        let obj = read_i32(&back.blocks[node], nl.collision).unwrap();
+        assert!(obj >= 0, "collision moved to the new node");
+        assert_eq!(
+            read_i32(&back.blocks[obj as usize], 0).unwrap(),
+            node as i32
+        );
+        // Same collision object (only its target changed); `take` now
+        // refuses it because its owner is moved, which is the point.
+        let rn = root(&n).unwrap();
+        let on = read_i32(&n.blocks[rn], node_layout(&n, rn).unwrap().collision).unwrap();
+        assert_eq!(obj, on);
+        assert_eq!(back.blocks[obj as usize][4..], n.blocks[on as usize][4..]);
+        assert!(take(&back).is_err());
         // The root itself stays put in children mode.
         assert_eq!(
             transform(&kids, root(&kids).unwrap()).unwrap(),

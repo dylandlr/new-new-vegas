@@ -361,8 +361,20 @@ enum NifCmd {
         dy: f32,
         #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
         dz: f32,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "wrap")]
         children: bool,
+        /// Put a node named NNVAlign under the root that carries the shift
+        /// and `--yaw`, and move the root's children and collision onto it.
+        #[arg(long)]
+        wrap: bool,
+        /// Turn about the root's Z axis, in degrees (with `--wrap` only).
+        #[arg(
+            long,
+            default_value_t = 0.0,
+            allow_negative_numbers = true,
+            requires = "wrap"
+        )]
+        yaw: f32,
     },
     /// Point FO4-format meshes at converted materials and textures under a
     /// prefix, for references whose target exists in `--converted`.
@@ -782,10 +794,16 @@ fn nif_cmd(c: NifCmd) -> Result<()> {
             dy,
             dz,
             children,
+            wrap,
+            yaw,
         } => {
             let mut n = nif::Nif::parse(&std::fs::read(&input)?)?;
             let d = [dx, dy, dz];
-            if children {
+            if wrap {
+                let (s, c) = yaw.to_radians().sin_cos();
+                let r = [c, -s, 0.0, s, c, 0.0, 0.0, 0.0, 1.0];
+                nnv_formats::collision::wrap_children(&mut n, d, r)?;
+            } else if children {
                 nnv_formats::collision::shift_children(&mut n, d)?;
             } else {
                 nnv_formats::collision::shift_root(&mut n, d)?;

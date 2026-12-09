@@ -150,10 +150,48 @@ pub const MAX_BOTTOM_OFFSET_SHARE: f32 = 0.1;
 /// long axis between X and Y means the replacement is turned 90 degrees.
 pub const YAW_ASPECT: f32 = 1.4;
 
+/// Largest size ratio (either way) of the matching extents, sorted long to
+/// short, before a replacement counts as another object.
+pub const MAX_SIZE_RATIO: f32 = 2.0;
+
 /// Why a replacement would sit wrong where the original is placed:
-/// floating, sinking or turned. `None` when it fits or can't be told.
+/// another size, floating, sinking, lying on its side, or turned. `None`
+/// when it fits or can't be told.
 /// Bounds are vertex bounds as placed (`[min xyz, max xyz]`).
 pub fn misfit(orig: [f32; 6], new: [f32; 6]) -> Option<String> {
+    let ext = |b: [f32; 6]| [b[3] - b[0], b[4] - b[1], b[5] - b[2]];
+    let (eo, en) = (ext(orig), ext(new));
+    // Sizes, orientation aside: a household bulb for a lighthouse lamp.
+    let sorted = |mut e: [f32; 3]| {
+        e.sort_by(|a, b| b.total_cmp(a));
+        e
+    };
+    let (so, sn) = (sorted(eo), sorted(en));
+    if so[0] > 0.0 && sn[0] > 0.0 {
+        let r = sn[0] / so[0];
+        if !(1.0 / MAX_SIZE_RATIO..=MAX_SIZE_RATIO).contains(&r) {
+            return Some(format!(
+                "replacement is x{r:.1} the original's size: likely another object"
+            ));
+        }
+    }
+    // Lying flat against standing on edge: whether the thinnest side is
+    // the height. Only told when the thinnest side clearly is one
+    // (below 0.7 of the next).
+    let thin_is_height = |e: [f32; 3]| {
+        let mut i = [0usize, 1, 2];
+        i.sort_by(|&a, &b| e[a].total_cmp(&e[b]));
+        (e[i[0]] < 0.7 * e[i[1]]).then_some(i[0] == 2)
+    };
+    if let (Some(a), Some(b)) = (thin_is_height(eo), thin_is_height(en))
+        && a != b
+    {
+        return Some(format!(
+            "replacement {} where the original {}: it is modelled along another axis",
+            if b { "lies flat" } else { "stands on edge" },
+            if a { "lies flat" } else { "stands on edge" }
+        ));
+    }
     let dz = new[2] - orig[2];
     let height = orig[5] - orig[2];
     if dz.abs() > MAX_BOTTOM_OFFSET.max(MAX_BOTTOM_OFFSET_SHARE * height) {
@@ -528,6 +566,13 @@ mod tests {
         // Long side along Y instead of X.
         let turned = misfit(orig, [-20.0, -50.0, 0.0, 20.0, 50.0, 100.0]).unwrap();
         assert!(turned.contains("turned 90"), "{turned}");
+        // Another object altogether: 3.6x smaller.
+        let small = misfit(orig, [-14.0, -5.0, 0.0, 14.0, 5.0, 28.0]).unwrap();
+        assert!(small.contains("size"), "{small}");
+        // Standing on edge against lying flat (a suitcase).
+        let case = [-20.0, -8.0, 0.0, 20.0, 8.0, 42.0];
+        let flat = misfit(case, [-25.0, -15.0, 0.0, 25.0, 15.0, 19.8]).unwrap();
+        assert!(flat.contains("lies flat"), "{flat}");
         // Square footprints can't be told apart.
         let sq = [-10.0, -10.0, 0.0, 10.0, 10.0, 10.0];
         assert_eq!(misfit(sq, [-11.0, -10.0, 0.0, 11.0, 10.0, 10.0]), None);

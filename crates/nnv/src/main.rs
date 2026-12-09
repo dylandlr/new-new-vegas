@@ -772,7 +772,7 @@ fn nif_cmd(c: NifCmd) -> Result<()> {
             let b = nnv_formats::collision::placed_vertex_bounds(&n);
             print_json(&serde_json::json!({
                 "placed": b.map(|b| serde_json::json!({"min": [b[0], b[1], b[2]], "max": [b[3], b[4], b[5]]})),
-                "note": if b.is_none() { "a node or shape is rotated, or no readable vertices" } else { "" },
+                "note": if b.is_none() { "no readable vertices" } else { "" },
             }))
         }
         NifCmd::Shift {
@@ -1692,8 +1692,8 @@ fn subdivide_list(p: &Path) -> Result<Vec<String>> {
     }
 }
 
-/// Vertex bounding box of a FO4 mesh as placed: through the node
-/// transforms when nothing is rotated, else over shape-local positions.
+/// Vertex bounding box of a FO4 mesh as placed (through the node
+/// transforms); over shape-local positions if no shape's vertices read.
 fn mesh_bounds(n: &nif::Nif) -> Option<([f32; 3], [f32; 3])> {
     if n.bs_version() != 130 {
         return None;

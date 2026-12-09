@@ -136,36 +136,47 @@ pub fn placed_bounds(nif: &Nif) -> Option<[f32; 6]> {
 
 /// Vertex bounds `[min x, min y, min z, max x, max y, max z]` of a FO4
 /// mesh in root space (the root's own transform included): every readable
-/// shape's vertices, moved and scaled by the nodes above it and its own
-/// transform. Editor markers (shapes named `EditorMarker...`, not drawn in
-/// game) are left out. `None` when anything on the way is rotated (see
-/// [`placed_bounds`]) or no shape has vertices.
+/// shape's vertices through the transforms of the nodes above it and its
+/// own. A transform maps `v` to `t + s * R v` with `R` read row by row, the
+/// convention Mesh Converter uses to build collision (`world()` in its
+/// convert_models.py). Editor markers (shapes named `EditorMarker...`, not
+/// drawn in game) are left out. `None` when no shape has vertices.
 pub fn placed_vertex_bounds(nif: &Nif) -> Option<[f32; 6]> {
+    type Affine = ([f32; 9], [f32; 3]);
     let shapes: std::collections::HashMap<usize, crate::geometry::TriShape> =
         crate::geometry::shapes(nif)
             .into_iter()
             .filter_map(|(i, s)| s.ok().map(|s| (i, s)))
             .collect();
+    let mul = |a: &[f32; 9], b: &[f32; 9]| -> [f32; 9] {
+        let mut m = [0f32; 9];
+        for r in 0..3 {
+            for c in 0..3 {
+                m[r * 3 + c] = (0..3).map(|k| a[r * 3 + k] * b[k * 3 + c]).sum();
+            }
+        }
+        m
+    };
+    let apply = |(m, t): &Affine, v: [f32; 3]| -> [f32; 3] {
+        [0, 1, 2].map(|r| t[r] + (0..3).map(|k| m[r * 3 + k] * v[k]).sum::<f32>())
+    };
     let root = root(nif).ok()?;
     let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
     let mut seen = vec![false; nif.blocks.len()];
-    let mut stack = vec![(root, [0f32; 3], 1f32)];
-    while let Some((i, pt, ps)) = stack.pop() {
+    let identity: Affine = ([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], [0.0; 3]);
+    let mut stack = vec![(root, identity)];
+    while let Some((i, parent)) = stack.pop() {
         if std::mem::replace(&mut seen[i], true) {
             continue;
         }
-        let (t, m, s) = transform(nif, i).ok()?;
-        if !rotation_is_identity(&m) {
-            return None;
-        }
-        let wt = [0, 1, 2].map(|k| pt[k] + ps * t[k]);
-        let ws = ps * s;
+        let (t, r, s) = transform(nif, i).ok()?;
+        let world: Affine = (mul(&parent.0, &r.map(|x| x * s)), apply(&parent, t));
         if is_node(nif, i) {
             for c in node_layout(nif, i).ok()?.children {
                 if c >= 0 && (c as usize) < nif.blocks.len() {
                     let c = c as usize;
                     if is_node(nif, c) || SHAPE_TYPES.contains(&nif.block_type(c)) {
-                        stack.push((c, wt, ws));
+                        stack.push((c, world));
                     }
                 }
             }
@@ -178,10 +189,10 @@ pub fn placed_vertex_bounds(nif: &Nif) -> Option<[f32; 6]> {
                 continue;
             }
             for v in &sh.vertices {
+                let w = apply(&world, v.position);
                 for k in 0..3 {
-                    let w = wt[k] + ws * v.position[k];
-                    lo[k] = lo[k].min(w);
-                    hi[k] = hi[k].max(w);
+                    lo[k] = lo[k].min(w[k]);
+                    hi[k] = hi[k].max(w[k]);
                 }
             }
         }
@@ -578,6 +589,24 @@ mod tests {
         shift_children(&mut kids, [0.0, 0.0, -5.0]).unwrap();
         let k = placed_vertex_bounds(&kids).unwrap();
         assert!((k[2] - b[2] + 5.0).abs() < 1e-3 && (k[5] - b[5] + 5.0).abs() < 1e-3);
+        // A root turned 90 degrees about Z (rows (0 -1 0)(1 0 0)(0 0 1))
+        // maps x to y and y to -x.
+        let mut turned = n.clone();
+        let at = node_layout(&turned, root(&turned).unwrap())
+            .unwrap()
+            .transform
+            + 12;
+        for (k, v) in [0.0f32, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+            .iter()
+            .enumerate()
+        {
+            turned.blocks[0][at + 4 * k..at + 4 * k + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let t = placed_vertex_bounds(&turned).unwrap();
+        let want = [-b[4], b[0], b[2], -b[1], b[3], b[5]];
+        for k in 0..6 {
+            assert!((t[k] - want[k]).abs() < 1e-3, "{k}: {t:?} vs {want:?}");
+        }
         // The root itself stays put in children mode.
         assert_eq!(
             transform(&kids, root(&kids).unwrap()).unwrap(),

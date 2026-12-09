@@ -379,6 +379,9 @@ pub struct Hints<'a> {
     /// Line the lowest points up whatever the ground says (vehicles: the
     /// wheels touch the road, wherever the terrain under the middle is).
     pub lowest_points: bool,
+    /// Turn settled by hand: used instead of the scored choice, and the
+    /// row is lined up even when nothing else is off.
+    pub yaw: Option<f32>,
 }
 
 /// A shift and turn that make the replacement stand where the original
@@ -415,7 +418,7 @@ pub fn align(
     }
     let turned = turn_misfit(ob, nb).is_some();
     let sinks = bottom_misfit(ob, nb).is_some();
-    if !turned && !sinks {
+    if !turned && !sinks && hints.yaw.is_none() {
         return Err("it fits already".into());
     }
     let oh = ob[5] - ob[2];
@@ -426,7 +429,9 @@ pub fn align(
     if sinks {
         let theirs = usable(hints.ground, ob);
         let mine = match usable(hints.candidate_ground, nb) {
-            Some(g) => Some((g.median, "its own placements")),
+            // Never deeper than its own lowest point: a ground measured
+            // just below it means it rests on the terrain.
+            Some(g) => Some((g.median.max(nb[2]), "its own placements")),
             None => on_origin(nb).then_some((0.0, "its origin")),
         };
         match theirs.zip(mine).filter(|_| !hints.lowest_points) {
@@ -447,15 +452,21 @@ pub fn align(
                 } else {
                     "no usable ground for the replacement"
                 };
-                let tops = ((nb[5] + dz) - ob[5]).abs() <= 0.1 * oh;
+                // Past the cap only when the two clearly are the same
+                // thing around another origin: tops lined up too, or every
+                // extent within x1.25 (a paper decal 1.2 units thick).
+                let tops = ((nb[5] + dz) - ob[5]).abs() <= (0.1 * oh).max(1.0);
+                let ext = |b: [f32; 6], k: usize| (b[k + 3] - b[k]).max(1e-3);
+                let alike = (0..3).all(|k| (0.8..=1.25).contains(&(ext(nb, k) / ext(ob, k))));
                 if dz.abs() > MAX_LOWEST_SHIFT.max(MAX_LOWEST_SHIFT_SHARE * oh)
                     && !tops
+                    && !alike
                     && !on_origin(nb)
                 {
                     return Err(format!(
                         "lining up the lowest points would move it {dz:+.0} units ({why}), \
-                         more than {:.0} with neither the tops lining up nor the replacement \
-                         standing on its origin",
+                         more than {:.0}, with the tops apart, the sizes unlike and the \
+                         replacement not standing on its origin",
                         MAX_LOWEST_SHIFT.max(MAX_LOWEST_SHIFT_SHARE * oh)
                     ));
                 }
@@ -489,14 +500,17 @@ pub fn align(
     };
     let (a, b) = if turned { (90.0, -90.0) } else { (0.0, 180.0) };
     let (sa, sb) = (volume_iou(&op, &place(a).1), volume_iou(&op, &place(b).1));
-    let yaw = if turned {
+    let yaw = if let Some(y) = hints.yaw {
+        how.push(format!("turned {y:+.0} degrees by hand"));
+        y
+    } else if turned {
         if sb > sa { b } else { a }
     } else if sb > sa + HALF_TURN_MARGIN {
         b
     } else {
         a
     };
-    if turned || yaw != 0.0 {
+    if hints.yaw.is_none() && (turned || yaw != 0.0) {
         how.push(format!(
             "turned {yaw:+.0} degrees (overlap {:.2} against {:.2} the other way)",
             sa.max(sb),
@@ -507,7 +521,7 @@ pub fn align(
     if d[0].hypot(d[1]) > 0.5 {
         how.push(format!("footprint centred ({:.0} units)", d[0].hypot(d[1])));
     }
-    if turned && (sa - sb).abs() < 0.02 {
+    if hints.yaw.is_none() && turned && (sa - sb).abs() < 0.02 {
         how.push("front and back can't be told apart: check which way it faces in game".into());
     }
     Ok(Alignment {
@@ -540,6 +554,56 @@ pub struct Options<'a> {
     /// The same for the replacements, measured over their own game's
     /// placements, by candidate mesh path.
     pub candidate_ground: Option<&'a BTreeMap<String, Ground>>,
+    /// Facings and keeps settled by hand, by Fallout 34 mesh path.
+    pub overrides: Option<&'a BTreeMap<String, Override>>,
+}
+
+/// A row settled by hand (`--overrides`): keep the original, or turn the
+/// replacement this way.
+#[derive(Debug, Clone, Default)]
+pub struct Override {
+    /// Keep the original.
+    pub keep: bool,
+    /// Turn about Z in degrees (replaces the automatic choice).
+    pub yaw: Option<f32>,
+    /// Why, for the report.
+    pub note: String,
+}
+
+/// Read an overrides CSV: `path,action,note`, where action is `keep` or a
+/// turn in degrees (`180`, `-90`, `0`).
+pub fn read_overrides(path: &Path) -> Result<BTreeMap<String, Override>> {
+    let mut r = csv::Reader::from_path(path).with_context(|| path.display().to_string())?;
+    let h = r.headers()?.clone();
+    let col = |n: &str| h.iter().position(|x| x.trim().eq_ignore_ascii_case(n));
+    let (p, act) = (
+        col("path").context("overrides: no path column")?,
+        col("action").context("overrides: no action column")?,
+    );
+    let note = col("note");
+    let mut out = BTreeMap::new();
+    for row in r.records() {
+        let row = row?;
+        let action = row.get(act).unwrap_or("").trim();
+        let mut o = Override {
+            note: note
+                .and_then(|i| row.get(i))
+                .unwrap_or("")
+                .trim()
+                .to_string(),
+            ..Default::default()
+        };
+        if action.eq_ignore_ascii_case("keep") {
+            o.keep = true;
+        } else {
+            o.yaw =
+                Some(action.parse().with_context(|| {
+                    format!("overrides: action `{action}` is not keep or degrees")
+                })?);
+        }
+        out.insert(paths::under_root(row.get(p).unwrap_or(""), "meshes"), o);
+    }
+    Ok(out)
 }
 
 /// Apply every row.
@@ -635,10 +699,24 @@ fn apply_one(
         }
     }
     let mut bytes = bytes;
+    // Measured as the game places them: the root's own transform ignored.
+    let forced = opts.overrides.and_then(|o| o.get(&d.path));
+    if forced.is_some_and(|f| f.keep) {
+        a.warnings.push(format!(
+            "kept the original: by hand ({})",
+            forced.map(|f| f.note.as_str()).unwrap_or("")
+        ));
+        return Ok(());
+    }
+    let forced_yaw = forced.and_then(|f| f.yaw);
     if opts.fit_check
-        && let Some(o) = original.as_ref().and_then(collision::placed_vertex_bounds)
-        && let Some(nb) = collision::placed_vertex_bounds(&n)
-        && let Some(why) = misfit(o, nb)
+        && let Some(o) = original
+            .as_ref()
+            .and_then(collision::placed_vertex_bounds_in_game)
+        && let Some(nb) = collision::placed_vertex_bounds_in_game(&n)
+        && let Some(why) = misfit(o, nb).or_else(|| {
+            forced_yaw.map(|y| format!("faces another way (set by hand: {y:+.0} degrees)"))
+        })
     {
         let fixed = if !opts.align {
             Err("lining up is off".to_string())
@@ -647,11 +725,13 @@ fn apply_one(
                 ground: opts.ground.and_then(|g| g.get(&d.path)),
                 candidate_ground: opts.candidate_ground.and_then(|g| g.get(&d.candidate)),
                 lowest_points: is_vehicle(&d.path),
+                yaw: forced_yaw,
             };
             original
                 .as_ref()
-                .and_then(collision::placed_mesh)
-                .zip(collision::placed_mesh(&n))
+                .filter(|_| !d.path.contains("/sky/"))
+                .and_then(collision::placed_mesh_in_game)
+                .zip(collision::placed_mesh_in_game(&n))
                 .ok_or_else(|| "a transform can't be read".to_string())
                 .and_then(|(o, m)| align((&o.0, &o.1), (&m.0, &m.1), hints))
                 .and_then(|al| {
@@ -659,9 +739,14 @@ fn apply_one(
                     let (sn, cs) = al.yaw.to_radians().sin_cos();
                     let r = [cs, -sn, 0.0, sn, cs, 0.0, 0.0, 0.0, 1.0];
                     collision::wrap_children(&mut m, al.d, r).map_err(|e| reason(&e))?;
-                    let mb = collision::placed_vertex_bounds(&m)
+                    let mb = collision::placed_vertex_bounds_in_game(&m)
                         .ok_or_else(|| "no bounds after lining up".to_string())?;
-                    match shape_misfit(o, mb).or_else(|| turn_misfit(o, mb)) {
+                    let turned = if forced_yaw.is_some() {
+                        None
+                    } else {
+                        turn_misfit(o, mb)
+                    };
+                    match shape_misfit(o, mb).or(turned) {
                         Some(still) => Err(format!("after lining up: {still}")),
                         None => Ok((m, al)),
                     }
@@ -744,7 +829,9 @@ fn apply_one(
             Ok(k) => {
                 bytes = m.to_bytes();
                 a.warnings.push(format!(
-                    "{k} furniture marker set(s) copied from the original: sit on it in game"
+                    "{k} furniture marker set(s) copied from the original (Fallout 4 \
+                     takes seats from the FURN record, which Fallout 34's lack, so this \
+                     likely changes nothing in game)"
                 ));
             }
             Err(e) => a.warnings.push(format!(
@@ -976,6 +1063,7 @@ mod tests {
             ground,
             candidate_ground,
             lowest_points: false,
+            yaw: None,
         };
         align((o, &[]), (n, &[]), hints)
     }
@@ -1037,6 +1125,7 @@ mod tests {
             ground: Some(&g),
             candidate_ground: None,
             lowest_points: true,
+            yaw: None,
         };
         let a = align((&nv, &[]), (&fo4, &[]), hints).unwrap();
         assert!((a.d[2] + 952.2).abs() < 1e-3, "{a:?}");
@@ -1107,6 +1196,48 @@ mod tests {
         // A symmetric box floating: no half turn.
         let up: Vec<[f32; 3]> = bar.iter().map(|p| [p[0], p[1], p[2] + 40.0]).collect();
         assert_eq!(al(&bar, &up, None, None).unwrap().yaw, 0.0);
+    }
+
+    #[test]
+    fn hand_settled_rows_and_thin_decals() {
+        // A desk that fits but faces backwards: turned by hand.
+        let desk = boxy([-30.0, -20.0, 0.0], [30.0, 20.0, 40.0]);
+        let hints = Hints {
+            yaw: Some(180.0),
+            ..Default::default()
+        };
+        let a = align((&desk, &[]), (&desk, &[]), hints).unwrap();
+        assert_eq!((a.yaw, a.d), (180.0, [0.0; 3]), "{a:?}");
+        assert!(a.how.contains("by hand"), "{}", a.how);
+        // A paper decal 1.2 thick around a centre origin against one on
+        // its own origin 40 units off: too far for the share, but the
+        // same size every way.
+        let paper = boxy([-20.0, -20.0, -40.6], [20.0, 20.0, -39.4]);
+        let other = boxy([-21.0, -19.0, 0.0], [21.0, 19.0, 1.3]);
+        let a = al(&paper, &other, None, None).unwrap();
+        assert!((a.d[2] + 40.6).abs() < 1e-3, "{a:?}");
+        // A replacement's own ground measured just under its lowest point:
+        // it rests on the terrain, not sunk below it.
+        let nv = boxy([-300.0, -300.0, -1009.5], [300.0, 300.0, 1009.5]);
+        let fo4 = boxy([-280.0, -280.0, -57.3], [280.0, 280.0, 2011.0]);
+        let a = al(&nv, &fo4, Some(&at(-718.0)), Some(&at(-90.0))).unwrap();
+        assert!((a.d[2] + 718.0 - 57.3).abs() < 1e-3, "{a:?}");
+    }
+
+    #[test]
+    fn overrides_are_read_from_csv() {
+        let dir = tempdir();
+        let p = dir.join("o.csv");
+        std::fs::write(
+            &p,
+            "path,action,note\nmeshes/a/Desk01.nif,180,lid slope\nb/trashbin01.nif,keep,wrong object\n",
+        )
+        .unwrap();
+        let o = read_overrides(&p).unwrap();
+        assert_eq!(o["meshes/a/desk01.nif"].yaw, Some(180.0));
+        assert!(o["meshes/b/trashbin01.nif"].keep);
+        std::fs::write(&p, "path,action\nx.nif,sideways\n").unwrap();
+        assert!(read_overrides(&p).is_err());
     }
 
     #[test]

@@ -185,6 +185,32 @@ pub type PlacedMesh = (Vec<[f32; 3]>, Vec<[u32; 3]>);
 /// Every vertex as placed and the triangles over them (indices into the
 /// returned vertices), by the same rules as [`placed_vertex_bounds`].
 pub fn placed_mesh(nif: &Nif) -> Option<PlacedMesh> {
+    mesh_through(nif, true)
+}
+
+/// [`placed_mesh`] the way the game places it: without the root's own
+/// transform. Fallout 4 ignores a placed object's root translation (seen
+/// in game on the water tower), and a root turn on a static looks ignored
+/// too (the Microscope01 original's 180-degree root yaw doesn't show
+/// against its NV placements; not yet checked in game).
+pub fn placed_mesh_in_game(nif: &Nif) -> Option<PlacedMesh> {
+    mesh_through(nif, false)
+}
+
+/// Bounds of [`placed_mesh_in_game`].
+pub fn placed_vertex_bounds_in_game(nif: &Nif) -> Option<[f32; 6]> {
+    let (v, _) = placed_mesh_in_game(nif)?;
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for w in v {
+        for k in 0..3 {
+            lo[k] = lo[k].min(w[k]);
+            hi[k] = hi[k].max(w[k]);
+        }
+    }
+    (lo[0] <= hi[0]).then_some([lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]])
+}
+
+fn mesh_through(nif: &Nif, with_root: bool) -> Option<PlacedMesh> {
     type Affine = ([f32; 9], [f32; 3]);
     let shapes: std::collections::HashMap<usize, crate::geometry::TriShape> =
         crate::geometry::shapes(nif)
@@ -217,7 +243,11 @@ pub fn placed_mesh(nif: &Nif) -> Option<PlacedMesh> {
         if i != root && hidden(nif, i) {
             continue;
         }
-        let (t, r, s) = transform(nif, i).ok()?;
+        let (t, r, s) = if i == root && !with_root {
+            ([0.0; 3], identity.0, 1.0)
+        } else {
+            transform(nif, i).ok()?
+        };
         let world: Affine = (mul(&parent.0, &r.map(|x| x * s)), apply(&parent, t));
         if walk(i) {
             for c in node_layout(nif, i).ok()?.children {
@@ -774,6 +804,9 @@ mod tests {
         {
             turned.blocks[0][at + 4 * k..at + 4 * k + 4].copy_from_slice(&v.to_le_bytes());
         }
+        // As the game places it, the root's turn doesn't count.
+        assert_eq!(placed_vertex_bounds_in_game(&turned), Some(b));
+        assert_eq!(placed_vertex_bounds_in_game(&up), Some(b));
         let t = placed_vertex_bounds(&turned).unwrap();
         let want = [-b[4], b[0], b[2], -b[1], b[3], b[5]];
         for k in 0..6 {

@@ -266,6 +266,10 @@ struct ApplyArgs {
     /// are merged.
     #[arg(long, num_args = 1..)]
     candidate_ground: Vec<PathBuf>,
+    /// CSV of rows settled by hand: `path,action,note`, action `keep` or a
+    /// turn in degrees for the replacement (`180`, `-90`).
+    #[arg(long)]
+    overrides: Option<PathBuf>,
     /// Report file.
     #[arg(long, default_value = "apply-report.csv")]
     report: PathBuf,
@@ -1586,12 +1590,18 @@ fn apply_cmd(a: ApplyArgs) -> Result<()> {
             .get_or_insert_with(Default::default)
             .extend(read_ground(p)?);
     }
+    let overrides = a
+        .overrides
+        .as_deref()
+        .map(apply::read_overrides)
+        .transpose()?;
     let opts = apply::Options {
         include_skinned: a.include_skinned,
         fit_check: !a.no_fit_check,
         align: !a.no_align,
         ground: ground.as_ref(),
         candidate_ground: candidate_ground.as_ref(),
+        overrides: overrides.as_ref(),
     };
     let done = apply::run(&rows, &sources, &a.out, &opts);
     let mut w = csv::Writer::from_path(&a.report)?;

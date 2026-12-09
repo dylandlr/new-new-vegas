@@ -58,7 +58,13 @@ const SHAPE_TYPES: &[&str] = &[
 
 /// Nodes that bounds walk into but collision is never moved onto: their
 /// children start where an NiNode's do (they only add fields after).
-const WALK_ONLY_NODE_TYPES: &[&str] = &["NiSwitchNode", "NiBillboardNode", "NiLODNode"];
+const WALK_ONLY_NODE_TYPES: &[&str] = &[
+    "NiSwitchNode",
+    "NiBillboardNode",
+    "NiLODNode",
+    "BSBlastNode",
+    "BSDamageStage",
+];
 
 /// NiAVObject flags bit 0: not drawn.
 fn hidden(nif: &Nif, i: usize) -> bool {

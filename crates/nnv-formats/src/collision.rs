@@ -163,6 +163,54 @@ pub fn placed_bounds(nif: &Nif) -> Option<[f32; 6]> {
 /// and billboard nodes are walked into (every child of a switch counts).
 /// `None` when no shape is left.
 pub fn placed_vertex_bounds(nif: &Nif) -> Option<[f32; 6]> {
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for w in placed_vertices(nif)? {
+        for k in 0..3 {
+            lo[k] = lo[k].min(w[k]);
+            hi[k] = hi[k].max(w[k]);
+        }
+    }
+    (lo[0] <= hi[0]).then_some([lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]])
+}
+
+/// Every vertex as placed, by the same rules as [`placed_vertex_bounds`].
+/// `None` when a transform can't be read.
+pub fn placed_vertices(nif: &Nif) -> Option<Vec<[f32; 3]>> {
+    placed_mesh(nif).map(|(v, _)| v)
+}
+
+/// Vertices as placed, and triangles as indices into them.
+pub type PlacedMesh = (Vec<[f32; 3]>, Vec<[u32; 3]>);
+
+/// Every vertex as placed and the triangles over them (indices into the
+/// returned vertices), by the same rules as [`placed_vertex_bounds`].
+pub fn placed_mesh(nif: &Nif) -> Option<PlacedMesh> {
+    mesh_through(nif, true)
+}
+
+/// [`placed_mesh`] the way the game places it: without the root's own
+/// transform. Fallout 4 ignores a placed object's root translation (seen
+/// in game on the water tower), and a root turn on a static looks ignored
+/// too (the Microscope01 original's 180-degree root yaw doesn't show
+/// against its NV placements; not yet checked in game).
+pub fn placed_mesh_in_game(nif: &Nif) -> Option<PlacedMesh> {
+    mesh_through(nif, false)
+}
+
+/// Bounds of [`placed_mesh_in_game`].
+pub fn placed_vertex_bounds_in_game(nif: &Nif) -> Option<[f32; 6]> {
+    let (v, _) = placed_mesh_in_game(nif)?;
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for w in v {
+        for k in 0..3 {
+            lo[k] = lo[k].min(w[k]);
+            hi[k] = hi[k].max(w[k]);
+        }
+    }
+    (lo[0] <= hi[0]).then_some([lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]])
+}
+
+fn mesh_through(nif: &Nif, with_root: bool) -> Option<PlacedMesh> {
     type Affine = ([f32; 9], [f32; 3]);
     let shapes: std::collections::HashMap<usize, crate::geometry::TriShape> =
         crate::geometry::shapes(nif)
@@ -182,7 +230,8 @@ pub fn placed_vertex_bounds(nif: &Nif) -> Option<[f32; 6]> {
         [0, 1, 2].map(|r| t[r] + (0..3).map(|k| m[r * 3 + k] * v[k]).sum::<f32>())
     };
     let root = root(nif).ok()?;
-    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    let mut out = Vec::new();
+    let mut tris: Vec<[u32; 3]> = Vec::new();
     let mut seen = vec![false; nif.blocks.len()];
     let identity: Affine = ([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], [0.0; 3]);
     let mut stack = vec![(root, identity)];
@@ -194,7 +243,11 @@ pub fn placed_vertex_bounds(nif: &Nif) -> Option<[f32; 6]> {
         if i != root && hidden(nif, i) {
             continue;
         }
-        let (t, r, s) = transform(nif, i).ok()?;
+        let (t, r, s) = if i == root && !with_root {
+            ([0.0; 3], identity.0, 1.0)
+        } else {
+            transform(nif, i).ok()?
+        };
         let world: Affine = (mul(&parent.0, &r.map(|x| x * s)), apply(&parent, t));
         if walk(i) {
             for c in node_layout(nif, i).ok()?.children {
@@ -216,16 +269,79 @@ pub fn placed_vertex_bounds(nif: &Nif) -> Option<[f32; 6]> {
             if name.to_ascii_lowercase().starts_with("editormarker") {
                 continue;
             }
-            for v in &sh.vertices {
-                let w = apply(&world, v.position);
-                for k in 0..3 {
-                    lo[k] = lo[k].min(w[k]);
-                    hi[k] = hi[k].max(w[k]);
-                }
-            }
+            let base = out.len() as u32;
+            let n = sh.vertices.len();
+            out.extend(sh.vertices.iter().map(|v| apply(&world, v.position)));
+            tris.extend(
+                sh.triangles
+                    .iter()
+                    .filter(|t| t.iter().all(|&k| (k as usize) < n))
+                    .map(|t| t.map(|k| base + k as u32)),
+            );
         }
     }
-    (lo[0] <= hi[0]).then_some([lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]])
+    Some((out, tris))
+}
+
+/// Extra data types that mark where actors sit, lie or lean (nif.xml).
+const MARKER_TYPES: [&str; 2] = ["BSFurnitureMarkerNode", "BSFurnitureMarker"];
+
+/// Copy the furniture markers on `from`'s root onto `to`'s root, where
+/// `to` has none of that type: without them nobody can use a replaced
+/// chair or bed. Marker positions stay in the root's space, so they fit
+/// when `to` stands where `from` does. Returns how many were copied.
+pub fn carry_markers(from: &Nif, to: &mut Nif) -> Result<usize> {
+    let extras = |nif: &Nif| -> Result<Vec<usize>> {
+        let r = root(nif)?;
+        let l = node_layout(nif, r)?;
+        let mut rd = Reader::new(&nif.blocks[r]);
+        rd.seek(8)?;
+        let mut v = Vec::new();
+        for _ in 0..l.n_extra {
+            let e = rd.i32()?;
+            if e >= 0 && (e as usize) < nif.blocks.len() {
+                v.push(e as usize);
+            }
+        }
+        Ok(v)
+    };
+    let have: Vec<String> = extras(to)?
+        .into_iter()
+        .map(|e| to.block_type(e).to_string())
+        .collect();
+    let mut copied = 0;
+    for e in extras(from)? {
+        let ty = from.block_type(e);
+        if !MARKER_TYPES.contains(&ty) || have.iter().any(|h| h == ty) {
+            continue;
+        }
+        let mut body = from.blocks[e].clone();
+        if body.len() < 4 {
+            continue;
+        }
+        // The name is an index into the string table: carry the string.
+        let idx = u32::from_le_bytes([body[0], body[1], body[2], body[3]]);
+        if let Some(name) = from.string(idx) {
+            let name = name.to_string();
+            let i = match to.strings.iter().position(|s| *s == name) {
+                Some(i) => i,
+                None => {
+                    to.strings.push(name);
+                    to.strings.len() - 1
+                }
+            };
+            body[0..4].copy_from_slice(&(i as u32).to_le_bytes());
+        }
+        let x = add_block(to, ty, body);
+        let r = root(to)?;
+        let l = node_layout(to, r)?;
+        let b = &mut to.blocks[r];
+        let at = 8 + 4 * l.n_extra;
+        b[4..8].copy_from_slice(&(l.n_extra as u32 + 1).to_le_bytes());
+        b.splice(at..at, (x as i32).to_le_bytes());
+        copied += 1;
+    }
+    Ok(copied)
 }
 
 /// Add `d` to the root node's translation, which moves everything under
@@ -262,6 +378,64 @@ pub fn shift_children(nif: &mut Nif, d: [f32; 3]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Move everything under the root, collision included, by `t + R v`
+/// (`R` row by row, as in [`placed_vertex_bounds`]): a new node named
+/// `NNVAlign` with that transform takes the root's children and its
+/// collision object, and becomes the root's only child. The root keeps its
+/// own transform, extra data (BSXFlags) and controllers. Fallout 4 ignores
+/// a placed object's root translation (seen in game), which is why the
+/// root itself isn't moved. Refused when the root's own transform isn't
+/// the identity. Returns the new node's index.
+pub fn wrap_children(nif: &mut Nif, t: [f32; 3], r: [f32; 9]) -> Result<usize> {
+    let root = root(nif)?;
+    let l = node_layout(nif, root)?;
+    // Under a moved, turned or scaled root the shift would be in another
+    // space, and the game's handling of a root transform is uncertain.
+    if !identity_transform(nif, root, l.transform)? {
+        return Err(Error::invalid("the root node is moved, rotated or scaled"));
+    }
+    let bs = nif.bs_version();
+    let flags = {
+        let (_, after_net) = read_net_name(&nif.blocks[root], bs, nif.block_type(root))?;
+        read_i32(&nif.blocks[root], after_net)? as u32
+    };
+    let coll = read_i32(&nif.blocks[root], l.collision)?;
+    let name = nif.strings.len() as u32;
+    nif.strings.push("NNVAlign".into());
+    let mut w = Writer::new();
+    w.u32(name).u32(0).i32(-1);
+    w.u32(flags);
+    for v in t {
+        w.f32(v);
+    }
+    for v in r {
+        w.f32(v);
+    }
+    w.f32(1.0).i32(coll);
+    w.u32(l.children.len() as u32);
+    for &c in &l.children {
+        w.i32(c);
+    }
+    let node = add_block(nif, "NiNode", w.into_inner());
+    // The root: no collision, one child.
+    let b = &mut nif.blocks[root];
+    b[l.collision..l.collision + 4].copy_from_slice(&(-1i32).to_le_bytes());
+    let kids = l.collision + 4;
+    let end = kids + 4 + 4 * l.children.len();
+    let mut new_kids = Vec::with_capacity(8);
+    new_kids.extend_from_slice(&1u32.to_le_bytes());
+    new_kids.extend_from_slice(&(node as i32).to_le_bytes());
+    b.splice(kids..end, new_kids);
+    // The collision object's target is its owner.
+    if coll >= 0 && (coll as usize) < nif.blocks.len() {
+        let o = &mut nif.blocks[coll as usize];
+        if o.len() >= 4 {
+            o[0..4].copy_from_slice(&(node as i32).to_le_bytes());
+        }
+    }
+    Ok(node)
 }
 
 fn shift_block(nif: &mut Nif, i: usize, at: usize, d: [f32; 3]) -> Result<()> {
@@ -630,6 +804,9 @@ mod tests {
         {
             turned.blocks[0][at + 4 * k..at + 4 * k + 4].copy_from_slice(&v.to_le_bytes());
         }
+        // As the game places it, the root's turn doesn't count.
+        assert_eq!(placed_vertex_bounds_in_game(&turned), Some(b));
+        assert_eq!(placed_vertex_bounds_in_game(&up), Some(b));
         let t = placed_vertex_bounds(&turned).unwrap();
         let want = [-b[4], b[0], b[2], -b[1], b[3], b[5]];
         for k in 0..6 {
@@ -641,11 +818,100 @@ mod tests {
         let (_, at) = read_net_name(&hid.blocks[sh], hid.bs_version(), hid.block_type(sh)).unwrap();
         hid.blocks[sh][at] |= 1;
         assert_eq!(placed_vertex_bounds(&hid), None);
+        // Wrapped: bounds move, collision follows to the new node.
+        let mut wrapped = n.clone();
+        let node = wrap_children(
+            &mut wrapped,
+            [0.0, 0.0, -7.0],
+            [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        )
+        .unwrap();
+        let back = Nif::parse(&wrapped.to_bytes()).unwrap();
+        let wb = placed_vertex_bounds(&back).unwrap();
+        assert!((wb[2] - b[2] + 7.0).abs() < 1e-3, "{wb:?}");
+        let r0 = root(&back).unwrap();
+        assert_eq!(node_layout(&back, r0).unwrap().children, vec![node as i32]);
+        let rl = node_layout(&back, r0).unwrap();
+        assert_eq!(read_i32(&back.blocks[r0], rl.collision).unwrap(), -1);
+        let nl = node_layout(&back, node).unwrap();
+        let obj = read_i32(&back.blocks[node], nl.collision).unwrap();
+        assert!(obj >= 0, "collision moved to the new node");
+        assert_eq!(
+            read_i32(&back.blocks[obj as usize], 0).unwrap(),
+            node as i32
+        );
+        // Same collision object (only its target changed); `take` now
+        // refuses it because its owner is moved, which is the point.
+        let rn = root(&n).unwrap();
+        let on = read_i32(&n.blocks[rn], node_layout(&n, rn).unwrap().collision).unwrap();
+        assert_eq!(obj, on);
+        assert_eq!(back.blocks[obj as usize][4..], n.blocks[on as usize][4..]);
+        assert!(take(&back).is_err());
+        // Under a moved root the shift would land elsewhere: refused.
+        let mut moved = n.clone();
+        shift_root(&mut moved, [1.0, 0.0, 0.0]).unwrap();
+        assert!(
+            wrap_children(
+                &mut moved,
+                [0.0; 3],
+                [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+            )
+            .is_err()
+        );
         // The root itself stays put in children mode.
         assert_eq!(
             transform(&kids, root(&kids).unwrap()).unwrap(),
             transform(&n, root(&n).unwrap()).unwrap()
         );
+    }
+
+    #[test]
+    fn furniture_markers_are_carried_to_a_mesh_without_them() {
+        let Some(n) = real("tests_tests_FO4_AlarmClock.nif") else {
+            return;
+        };
+        // A chair-like original: one marker set named FRN on the root.
+        let mut chair = n.clone();
+        chair.strings.push("FRN".into());
+        let name = (chair.strings.len() - 1) as u32;
+        let mut w = Writer::new();
+        w.u32(name)
+            .u32(1)
+            .f32(1.0)
+            .f32(2.0)
+            .f32(3.0)
+            .f32(0.5)
+            .u16(1)
+            .u16(3);
+        let body = w.into_inner();
+        let x = add_block(&mut chair, "BSFurnitureMarkerNode", body.clone());
+        let r = root(&chair).unwrap();
+        let l = node_layout(&chair, r).unwrap();
+        let b = &mut chair.blocks[r];
+        b[4..8].copy_from_slice(&(l.n_extra as u32 + 1).to_le_bytes());
+        let at = 8 + 4 * l.n_extra;
+        b.splice(at..at, (x as i32).to_le_bytes());
+        let chair = Nif::parse(&chair.to_bytes()).unwrap();
+
+        let mut to = n.clone();
+        assert_eq!(carry_markers(&chair, &mut to).unwrap(), 1);
+        let back = Nif::parse(&to.to_bytes()).unwrap();
+        let r = root(&back).unwrap();
+        let l = node_layout(&back, r).unwrap();
+        assert_eq!(
+            l.n_extra,
+            node_layout(&n, root(&n).unwrap()).unwrap().n_extra + 1
+        );
+        let m = (0..back.blocks.len())
+            .find(|&i| back.block_type(i) == "BSFurnitureMarkerNode")
+            .unwrap();
+        let idx = u32::from_le_bytes(back.blocks[m][0..4].try_into().unwrap());
+        assert_eq!(back.string(idx), Some("FRN"));
+        assert_eq!(back.blocks[m][4..], body[4..]);
+        // Once there, not copied again; a mesh without markers gives none.
+        assert_eq!(carry_markers(&chair, &mut to).unwrap(), 0);
+        let mut plain = n.clone();
+        assert_eq!(carry_markers(&n, &mut plain).unwrap(), 0);
     }
 
     #[test]

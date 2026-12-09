@@ -323,7 +323,7 @@ fn combined_refs(d: &[u8]) -> Result<HashSet<u32>> {
     Ok(out)
 }
 
-fn decompress(data: &[u8]) -> std::io::Result<Vec<u8>> {
+pub(crate) fn decompress(data: &[u8]) -> std::io::Result<Vec<u8>> {
     if data.len() < 4 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::UnexpectedEof,

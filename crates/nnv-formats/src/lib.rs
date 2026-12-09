@@ -26,5 +26,6 @@ pub mod plugin_write;
 pub mod reader;
 pub mod shader;
 pub mod source;
+pub mod terrain;
 
 pub use error::{Error, Result};

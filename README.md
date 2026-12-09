@@ -34,6 +34,7 @@ This repository contains code only, never game files.
 | `nnv apply` | Writes the replacements you accepted in the review table into the override mod, at the Fallout 34 paths they replace. Skips skinned meshes unless asked. Gives a replacement without collision the original's, when the sizes match. |
 | `nnv ba2`, `nnv bsa` | List, extract and (BA2 only) pack archives. |
 | `nnv extract` | Copy listed files out of a whole data folder, whichever archive they are in. |
+| `nnv nif bounds`, `nnv nif shift` | Print a mesh's vertex bounds as placed (through its node transforms); move a mesh by an offset, at the root (collision moves with it) or with `--children` below it. For lining up replacements whose origin sits elsewhere than the original's. |
 | `nnv nif info`, `nnv material info`, `nnv material from-json`, `nnv plugin`, `nnv dds` | Inspect single files; edit a material as JSON. |
 
 Run `nnv help` or `nnv <command> --help` for every option.

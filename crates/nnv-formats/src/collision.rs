@@ -134,6 +134,102 @@ pub fn placed_bounds(nif: &Nif) -> Option<[f32; 6]> {
     (lo[0] <= hi[0]).then_some([lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]])
 }
 
+/// Vertex bounds `[min x, min y, min z, max x, max y, max z]` of a FO4
+/// mesh in root space (the root's own transform included): every readable
+/// shape's vertices, moved and scaled by the nodes above it and its own
+/// transform. `None` when anything on the way is rotated (see
+/// [`placed_bounds`]) or no shape has vertices.
+pub fn placed_vertex_bounds(nif: &Nif) -> Option<[f32; 6]> {
+    let shapes: std::collections::HashMap<usize, crate::geometry::TriShape> =
+        crate::geometry::shapes(nif)
+            .into_iter()
+            .filter_map(|(i, s)| s.ok().map(|s| (i, s)))
+            .collect();
+    let root = root(nif).ok()?;
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    let mut seen = vec![false; nif.blocks.len()];
+    let mut stack = vec![(root, [0f32; 3], 1f32)];
+    while let Some((i, pt, ps)) = stack.pop() {
+        if std::mem::replace(&mut seen[i], true) {
+            continue;
+        }
+        let (t, m, s) = transform(nif, i).ok()?;
+        if !rotation_is_identity(&m) {
+            return None;
+        }
+        let wt = [0, 1, 2].map(|k| pt[k] + ps * t[k]);
+        let ws = ps * s;
+        if is_node(nif, i) {
+            for c in node_layout(nif, i).ok()?.children {
+                if c >= 0 && (c as usize) < nif.blocks.len() {
+                    let c = c as usize;
+                    if is_node(nif, c) || SHAPE_TYPES.contains(&nif.block_type(c)) {
+                        stack.push((c, wt, ws));
+                    }
+                }
+            }
+        } else if let Some(sh) = shapes.get(&i) {
+            for v in &sh.vertices {
+                for k in 0..3 {
+                    let w = wt[k] + ws * v.position[k];
+                    lo[k] = lo[k].min(w);
+                    hi[k] = hi[k].max(w);
+                }
+            }
+        }
+    }
+    (lo[0] <= hi[0]).then_some([lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]])
+}
+
+/// Add `d` to the root node's translation, which moves everything under
+/// it, collision attached to the root included (whether Fallout 4 honours
+/// a root translation on a placed object is for an in-game check).
+pub fn shift_root(nif: &mut Nif, d: [f32; 3]) -> Result<()> {
+    let root = root(nif)?;
+    let at = node_layout(nif, root)?.transform;
+    shift_block(nif, root, at, d)
+}
+
+/// Add `d` (root space) to the translation of each node and shape directly
+/// under the root, leaving the root and anything attached to it (its
+/// collision) where it is. Refused when the root is rotated.
+pub fn shift_children(nif: &mut Nif, d: [f32; 3]) -> Result<()> {
+    let root = root(nif)?;
+    let (_, m, s) = transform(nif, root)?;
+    if !rotation_is_identity(&m) || s.abs() < 1e-6 {
+        return Err(Error::invalid("the root is rotated or scaled to 0"));
+    }
+    let local = d.map(|v| v / s);
+    for c in node_layout(nif, root)?.children {
+        if c < 0 || c as usize >= nif.blocks.len() {
+            continue;
+        }
+        let c = c as usize;
+        if is_node(nif, c) {
+            let at = node_layout(nif, c)?.transform;
+            shift_block(nif, c, at, local)?;
+        } else if SHAPE_TYPES.contains(&nif.block_type(c)) {
+            let (_, after_net) =
+                read_net_name(&nif.blocks[c], nif.bs_version(), nif.block_type(c))?;
+            shift_block(nif, c, after_net + 4, local)?;
+        }
+    }
+    Ok(())
+}
+
+fn shift_block(nif: &mut Nif, i: usize, at: usize, d: [f32; 3]) -> Result<()> {
+    let b = &mut nif.blocks[i];
+    if b.len() < at + 12 {
+        return Err(Error::invalid("block too short for a transform"));
+    }
+    for (k, dv) in d.iter().enumerate() {
+        let o = at + 4 * k;
+        let v = f32::from_le_bytes(b[o..o + 4].try_into().unwrap()) + dv;
+        b[o..o + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    Ok(())
+}
+
 fn root(nif: &Nif) -> Result<usize> {
     let mut r = Reader::new(&nif.footer);
     let n = r.u32()?;
@@ -448,6 +544,37 @@ mod tests {
         // moved there, its sphere stays inside the body's, so the placed
         // bounds are the body's.
         assert_eq!(placed_bounds(&machine), machine.summary().bounds);
+    }
+
+    #[test]
+    fn shifting_moves_the_vertex_bounds() {
+        let Some(n) = real("tests_tests_FO4_AlarmClock.nif") else {
+            eprintln!("NNV_REAL_SAMPLES not set; skipped");
+            return;
+        };
+        let b = placed_vertex_bounds(&n).expect("the clock has vertices");
+        // Inside its bounding sphere's box.
+        let sb = placed_bounds(&n).unwrap();
+        for k in 0..3 {
+            assert!(b[k] >= sb[k] - 1e-3 && b[k + 3] <= sb[k + 3] + 1e-3);
+        }
+        assert!(b[0] <= b[3] && b[2] <= b[5]);
+        let mut up = n.clone();
+        shift_root(&mut up, [1.0, 2.0, 30.0]).unwrap();
+        let u = placed_vertex_bounds(&Nif::parse(&up.to_bytes()).unwrap()).unwrap();
+        for k in 0..6 {
+            let d = [1.0, 2.0, 30.0][k % 3];
+            assert!((u[k] - b[k] - d).abs() < 1e-3, "{k}: {b:?} -> {u:?}");
+        }
+        let mut kids = n.clone();
+        shift_children(&mut kids, [0.0, 0.0, -5.0]).unwrap();
+        let k = placed_vertex_bounds(&kids).unwrap();
+        assert!((k[2] - b[2] + 5.0).abs() < 1e-3 && (k[5] - b[5] + 5.0).abs() < 1e-3);
+        // The root itself stays put in children mode.
+        assert_eq!(
+            transform(&kids, root(&kids).unwrap()).unwrap(),
+            transform(&n, root(&n).unwrap()).unwrap()
+        );
     }
 
     #[test]

@@ -79,6 +79,10 @@ pub struct ClassProfile {
     pub envmap_fraction: f32,
     /// Most used cubemaps (path relative to `textures\`), with counts.
     pub envmaps: Vec<(String, usize)>,
+    /// Environment-map mask scale of the materials that have one on
+    /// (absent in profiles made before it was measured).
+    #[serde(default)]
+    pub envmap_mask_scale: Stat,
     /// Fraction of materials that receive shadows (absent in profiles made
     /// before it was measured).
     #[serde(default)]
@@ -227,6 +231,7 @@ struct Sample {
     smoothness: f32,
     receive_shadows: bool,
     envmap: Option<String>,
+    envmap_mask_scale: f32,
 }
 
 /// Measure every `.bgsm` of a (Fallout 4) source.
@@ -269,6 +274,7 @@ pub fn build(source: &DataSource, opts: &ProfileOptions) -> Profile {
                     .base
                     .environment_mapping
                     .then(|| paths::under_root(&m.envmap_texture, "textures")),
+                envmap_mask_scale: m.base.environment_mapping_mask_scale,
             })
         })
         .collect();
@@ -304,6 +310,7 @@ pub fn build(source: &DataSource, opts: &ProfileOptions) -> Profile {
                     smoothness: col(&|s| Some(s.smoothness)),
                     envmap_fraction: with_env as f32 / list.len().max(1) as f32,
                     envmaps,
+                    envmap_mask_scale: col(&|s| s.envmap.is_some().then_some(s.envmap_mask_scale)),
                     receive_shadows_fraction: Some(
                         list.iter().filter(|s| s.receive_shadows).count() as f32
                             / list.len().max(1) as f32,
@@ -321,18 +328,19 @@ pub fn build(source: &DataSource, opts: &ProfileOptions) -> Profile {
 /// Markdown table of a profile.
 pub fn report_markdown(p: &Profile) -> String {
     let mut s = format!(
-        "# Reference profile: {}\n\n| class | materials | diffuse luma p10/p50/p90 | spec level p10/p50/p90 | gloss p10/p50/p90 | envmap on | usual cubemap |\n|---|---|---|---|---|---|---|\n",
+        "# Reference profile: {}\n\n| class | materials | diffuse luma p10/p50/p90 | spec level p10/p50/p90 | gloss p10/p50/p90 | envmap on | envmap mask p50 | usual cubemap |\n|---|---|---|---|---|---|---|---|\n",
         p.source
     );
     let t = |st: &Stat| format!("{:.3} / {:.3} / {:.3}", st.p10, st.p50, st.p90);
     for (k, c) in &p.classes {
         s.push_str(&format!(
-            "| {k} | {} | {} | {} | {} | {:.0}% | {} |\n",
+            "| {k} | {} | {} | {} | {} | {:.0}% | {:.2} | {} |\n",
             c.materials,
             t(&c.diffuse_luma),
             t(&c.spec_level),
             t(&c.gloss),
             c.envmap_fraction * 100.0,
+            c.envmap_mask_scale.p50,
             c.envmaps.first().map(|e| e.0.as_str()).unwrap_or("-")
         ));
     }
@@ -369,6 +377,7 @@ mod tests {
             m.specular_mult = 1.0;
             m.smoothness = 1.0;
             m.base.environment_mapping = true;
+            m.base.environment_mapping_mask_scale = 0.25 * (i + 1) as f32;
             m.envmap_texture = "Shared\\Cubemaps\\TestCube.dds".into();
             put(
                 &dir,
@@ -409,6 +418,7 @@ mod tests {
             metal.gloss
         );
         assert_eq!(metal.envmap_fraction, 1.0);
+        assert_eq!(metal.envmap_mask_scale.p50, 0.5);
         assert_eq!(metal.envmaps[0].0, "textures/shared/cubemaps/testcube.dds");
         assert!(report_markdown(&p).contains("| metal | 3 |"));
     }

@@ -232,6 +232,11 @@ struct ApplyArgs {
     /// Also replace skinned meshes (armour, bodies, creatures).
     #[arg(long)]
     include_skinned: bool,
+    /// Write replacements even where they would float, sink or be turned 90
+    /// degrees against the original (by default the original is kept and
+    /// the report says why).
+    #[arg(long)]
+    no_fit_check: bool,
     /// Report file.
     #[arg(long, default_value = "apply-report.csv")]
     report: PathBuf,
@@ -341,6 +346,24 @@ enum BsaCmd {
 enum NifCmd {
     /// Print a mesh summary as JSON.
     Info { file: PathBuf },
+    /// Print a FO4 mesh's vertex bounds as placed (through its node
+    /// transforms) as JSON.
+    Bounds { file: PathBuf },
+    /// Move a FO4 mesh: add an offset to its root node's translation
+    /// (collision on the root moves too), or with `--children` to each node
+    /// and shape directly under the root (the root and its collision stay).
+    Shift {
+        input: PathBuf,
+        out: PathBuf,
+        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+        dx: f32,
+        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+        dy: f32,
+        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+        dz: f32,
+        #[arg(long)]
+        children: bool,
+    },
     /// Point FO4-format meshes at converted materials and textures under a
     /// prefix, for references whose target exists in `--converted`.
     Retarget {
@@ -743,6 +766,36 @@ fn nif_cmd(c: NifCmd) -> Result<()> {
         NifCmd::Info { file } => {
             let n = nif::Nif::parse(&std::fs::read(&file)?)?;
             print_json(&n.summary())
+        }
+        NifCmd::Bounds { file } => {
+            let n = nif::Nif::parse(&std::fs::read(&file)?)?;
+            let b = nnv_formats::collision::placed_vertex_bounds(&n);
+            print_json(&serde_json::json!({
+                "placed": b.map(|b| serde_json::json!({"min": [b[0], b[1], b[2]], "max": [b[3], b[4], b[5]]})),
+                "note": if b.is_none() { "no readable vertices" } else { "" },
+            }))
+        }
+        NifCmd::Shift {
+            input,
+            out,
+            dx,
+            dy,
+            dz,
+            children,
+        } => {
+            let mut n = nif::Nif::parse(&std::fs::read(&input)?)?;
+            let d = [dx, dy, dz];
+            if children {
+                nnv_formats::collision::shift_children(&mut n, d)?;
+            } else {
+                nnv_formats::collision::shift_root(&mut n, d)?;
+            }
+            if let Some(p) = out.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            std::fs::write(&out, n.to_bytes())?;
+            eprintln!("wrote {}", out.display());
+            Ok(())
         }
         NifCmd::Retarget {
             input,
@@ -1423,7 +1476,7 @@ fn apply_cmd(a: ApplyArgs) -> Result<()> {
         fo76_meshes: fo76.as_ref(),
         fanmade: fan.iter().map(|s| (s.label.clone(), s)).collect(),
     };
-    let done = apply::run(&rows, &sources, &a.out, a.include_skinned);
+    let done = apply::run(&rows, &sources, &a.out, a.include_skinned, !a.no_fit_check);
     let mut w = csv::Writer::from_path(&a.report)?;
     w.write_record([
         "path",
@@ -1639,11 +1692,14 @@ fn subdivide_list(p: &Path) -> Result<Vec<String>> {
     }
 }
 
-/// Vertex bounding box over the readable shapes of a FO4 mesh (shape-local
-/// positions; node transforms are not applied).
+/// Vertex bounding box of a FO4 mesh as placed (through the node
+/// transforms); over shape-local positions if no shape's vertices read.
 fn mesh_bounds(n: &nif::Nif) -> Option<([f32; 3], [f32; 3])> {
     if n.bs_version() != 130 {
         return None;
+    }
+    if let Some(b) = nnv_formats::collision::placed_vertex_bounds(n) {
+        return Some(([b[0], b[1], b[2]], [b[3], b[4], b[5]]));
     }
     let mut lo = [f32::MAX; 3];
     let mut hi = [f32::MIN; 3];

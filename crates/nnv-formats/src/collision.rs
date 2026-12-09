@@ -277,10 +277,16 @@ pub fn shift_children(nif: &mut Nif, d: [f32; 3]) -> Result<()> {
 /// collision object, and becomes the root's only child. The root keeps its
 /// own transform, extra data (BSXFlags) and controllers. Fallout 4 ignores
 /// a placed object's root translation (seen in game), which is why the
-/// root itself isn't moved. Returns the new node's index.
+/// root itself isn't moved. Refused when the root's own transform isn't
+/// the identity. Returns the new node's index.
 pub fn wrap_children(nif: &mut Nif, t: [f32; 3], r: [f32; 9]) -> Result<usize> {
     let root = root(nif)?;
     let l = node_layout(nif, root)?;
+    // Under a moved, turned or scaled root the shift would be in another
+    // space, and the game's handling of a root transform is uncertain.
+    if !identity_transform(nif, root, l.transform)? {
+        return Err(Error::invalid("the root node is moved, rotated or scaled"));
+    }
     let bs = nif.bs_version();
     let flags = {
         let (_, after_net) = read_net_name(&nif.blocks[root], bs, nif.block_type(root))?;
@@ -729,6 +735,17 @@ mod tests {
         assert_eq!(obj, on);
         assert_eq!(back.blocks[obj as usize][4..], n.blocks[on as usize][4..]);
         assert!(take(&back).is_err());
+        // Under a moved root the shift would land elsewhere: refused.
+        let mut moved = n.clone();
+        shift_root(&mut moved, [1.0, 0.0, 0.0]).unwrap();
+        assert!(
+            wrap_children(
+                &mut moved,
+                [0.0; 3],
+                [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+            )
+            .is_err()
+        );
         // The root itself stays put in children mode.
         assert_eq!(
             transform(&kids, root(&kids).unwrap()).unwrap(),

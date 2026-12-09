@@ -260,6 +260,12 @@ pub struct Ground {
 /// Largest rotation about X or Y (radians) for a placement to count.
 pub const MAX_TILT: f32 = 0.035;
 
+/// How far an angle (radians) is from level: 6.28 is as level as 0.
+fn tilt(a: f32) -> f32 {
+    let t = a.rem_euclid(std::f32::consts::TAU);
+    t.min(std::f32::consts::TAU - t)
+}
+
 /// Ground height in model space for every model placed directly (not
 /// through a static collection) in an exterior worldspace.
 pub fn ground(load_order: &[Plugin], terrain: &Terrain) -> BTreeMap<String, Ground> {
@@ -275,7 +281,7 @@ pub fn ground(load_order: &[Plugin], terrain: &Terrain) -> BTreeMap<String, Grou
             continue;
         };
         let e = samples.entry(model.to_string()).or_default();
-        let level = r.rot[0].abs() <= MAX_TILT && r.rot[1].abs() <= MAX_TILT;
+        let level = tilt(r.rot[0]) <= MAX_TILT && tilt(r.rot[1]) <= MAX_TILT;
         match terrain
             .height(&r.world, r.pos[0], r.pos[1])
             .filter(|_| level && r.scale > 0.0)
@@ -406,6 +412,14 @@ mod tests {
                 Some(0.5),
             ),
             refr(0xA03, 0x800, [x, y, 0.0], [0.3, 0.0, 0.0], None),
+            // Level, written as a full turn less a hair.
+            refr(
+                0xA04,
+                0x800,
+                [x, y, 1160.0 + 718.0],
+                [6.27, -6.279, 0.0],
+                None,
+            ),
         ]
         .concat();
         let world_kids = [
@@ -432,7 +446,7 @@ mod tests {
         let bytes = sample();
         let mut t = Terrain::default();
         t.read("NV.esm", &bytes).unwrap();
-        assert_eq!(t.refs.len(), 3, "the interior tower is left out");
+        assert_eq!(t.refs.len(), 4, "the interior tower is left out");
         let world = FormKey {
             plugin: "nv.esm".into(),
             id: 0xD00,
@@ -451,7 +465,7 @@ mod tests {
         let plugins = vec![Plugin::parse("NV.esm", &bytes).unwrap()];
         let g = ground(&plugins, &t);
         let tower = &g["meshes/fallout34/watertower.nif"];
-        assert_eq!((tower.samples, tower.skipped), (2, 1));
+        assert_eq!((tower.samples, tower.skipped), (3, 1));
         assert!((tower.median + 718.0).abs() < 1e-3, "{tower:?}");
         assert!((tower.p25 + 718.0).abs() < 1e-3 && (tower.p75 + 718.0).abs() < 1e-3);
     }

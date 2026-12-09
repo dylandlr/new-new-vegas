@@ -16,6 +16,7 @@
 use crate::vfs::DataSource;
 use anyhow::{Context, Result, bail};
 use nnv_formats::bgsm::Material;
+use nnv_formats::terrain::Ground;
 use nnv_formats::{collision, nif, paths};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -274,26 +275,31 @@ fn bounds(v: &[[f32; 3]]) -> Option<[f32; 6]> {
     (b[0] <= b[3]).then_some(b)
 }
 
-/// How much of the original's top-down footprint (a 16 x 16 grid over its
-/// XY bounds) the replacement covers and vice versa: intersection over
-/// union of the occupied cells.
-fn footprint_iou(orig: &[[f32; 3]], new: &[[f32; 3]], frame: [f32; 6]) -> f32 {
-    const N: usize = 16;
+/// How much of the original's volume the replacement fills and vice
+/// versa: intersection over union of the occupied cells of a 12 x 12 x 12
+/// grid over the original's bounds. Heights count, so a car's bonnet and
+/// boot tell front from back where the top-down outline can't.
+fn volume_iou(orig: &[[f32; 3]], new: &[[f32; 3]], frame: [f32; 6]) -> f32 {
+    const N: usize = 12;
+    let n = N as f32;
     let cells = |v: &[[f32; 3]]| {
-        let mut g = [false; N * N];
-        let (w, h) = (
-            (frame[3] - frame[0]).max(1e-3),
-            (frame[4] - frame[1]).max(1e-3),
-        );
+        let mut g = vec![false; N * N * N];
         for p in v {
-            let x = ((p[0] - frame[0]) / w * N as f32).floor();
-            let y = ((p[1] - frame[1]) / h * N as f32).floor();
-            // Points on the far edge belong to the last cell; a sliver
-            // past either edge (rounding) to the cell beside it.
-            let n = N as f32;
-            if (-0.5..n + 0.5).contains(&x) && (-0.5..n + 0.5).contains(&y) {
-                let c = |v: f32| v.clamp(0.0, n - 1.0) as usize;
-                g[c(y) * N + c(x)] = true;
+            let mut idx = [0usize; 3];
+            let mut inside = true;
+            for k in 0..3 {
+                let w = (frame[k + 3] - frame[k]).max(1e-3);
+                let x = (p[k] - frame[k]) / w * n;
+                // Points on the far edge belong to the last cell; a
+                // sliver past either edge (rounding) to the cell beside it.
+                if !(-0.5..n + 0.5).contains(&x) {
+                    inside = false;
+                    break;
+                }
+                idx[k] = x.clamp(0.0, n - 1.0) as usize;
+            }
+            if inside {
+                g[(idx[2] * N + idx[1]) * N + idx[0]] = true;
             }
         }
         g
@@ -308,23 +314,50 @@ fn footprint_iou(orig: &[[f32; 3]], new: &[[f32; 3]], frame: [f32; 6]) -> f32 {
     }
 }
 
+/// Largest share of the original's height the lowest points may be moved
+/// by when no ground measurement says where the replacement belongs:
+/// beyond it the replacement is likely meant to be partly buried (or to
+/// stand on something) and the original is kept.
+pub const MAX_LOWEST_SHIFT_SHARE: f32 = 0.25;
+/// Units the lowest points may always be moved by (small clutter floating
+/// a hand's width above a table).
+pub const MAX_LOWEST_SHIFT: f32 = 32.0;
+
+/// Where the ground sits in a replacement's own space: measured from its
+/// own game's placements when there are some, else its origin when it is
+/// modelled standing on it (lowest point between 15% of its height below
+/// the origin and 2% above).
+fn own_ground(b: [f32; 6], measured: Option<&Ground>) -> Option<(f32, &'static str)> {
+    if let Some(g) = measured.filter(|g| g.samples > 0) {
+        return Some((g.median, "its own placements"));
+    }
+    let h = b[5] - b[2];
+    (-0.15 * h..=0.02 * h)
+        .contains(&b[2])
+        .then_some((0.0, "its origin"))
+}
+
 /// A shift and turn that make the replacement stand where the original
 /// does, for one that floats, sinks or is turned 90 degrees; `None` when
-/// it fits already or can't be fixed this way (another size or axis).
+/// it fits already or can't be fixed this way (another size or axis, or a
+/// large shift nothing measured backs).
 ///
-/// - Turned: of +90 and -90 degrees, the one whose top-down footprint
-///   overlaps the original's more; the footprints are then centred.
+/// - Turned: of +90 and -90 degrees, the one whose volume overlaps the
+///   original's more (see [`volume_iou`]); the footprints are then centred.
 /// - Floating or sinking: with `ground` (where the terrain meets the
-///   original in its own space, over its placements) and a replacement
-///   modelled with its origin at ground level (lowest point between 15%
-///   of its height below the origin and 2% above), the origin goes to
-///   that height: an original sunk into the terrain by design doesn't sink
-///   the replacement with it. Otherwise the lowest points are lined up.
+///   original in its own space, over its placements) and the replacement's
+///   own ground (see [`own_ground`]; `candidate_ground` is measured over
+///   the replacement's own game), the replacement's ground goes to the
+///   original's: an original sunk into the terrain by design doesn't sink
+///   the replacement with it, and one meant to be partly buried stays so.
+///   Otherwise the lowest points are lined up, up to [`MAX_LOWEST_SHIFT`]
+///   units or [`MAX_LOWEST_SHIFT_SHARE`] of the original's height.
 ///   Footprints more than [`MAX_CENTRE_OFFSET_SHARE`] apart are centred.
 pub fn align(
     orig: &[[f32; 3]],
     new: &[[f32; 3]],
-    ground: Option<&nnv_formats::terrain::Ground>,
+    ground: Option<&Ground>,
+    candidate_ground: Option<&Ground>,
 ) -> Option<Alignment> {
     let (ob, nb) = (bounds(orig)?, bounds(new)?);
     if shape_misfit(ob, nb).is_some() {
@@ -345,15 +378,19 @@ pub fn align(
             let c = [
                 (ob[0] + ob[3] - b[0] - b[3]) / 2.0,
                 (ob[1] + ob[4] - b[1] - b[4]) / 2.0,
+                ob[2] - b[2],
             ];
-            let v: Vec<[f32; 3]> = v.iter().map(|p| [p[0] + c[0], p[1] + c[1], p[2]]).collect();
-            footprint_iou(orig, &v, ob)
+            let v: Vec<[f32; 3]> = v
+                .iter()
+                .map(|p| [p[0] + c[0], p[1] + c[1], p[2] + c[2]])
+                .collect();
+            volume_iou(orig, &v, ob)
         };
         let (plus, minus) = (score(90.0), score(-90.0));
         yaw = if minus > plus { -90.0 } else { 90.0 };
         tied = (plus - minus).abs() < 0.02;
         how.push(format!(
-            "turned {yaw:+.0} degrees (footprint overlap {:.2} against {:.2} the other way)",
+            "turned {yaw:+.0} degrees (overlap {:.2} against {:.2} the other way)",
             plus.max(minus),
             plus.min(minus)
         ));
@@ -368,35 +405,36 @@ pub fn align(
         d[0] = centre(0);
         d[1] = centre(1);
         if apart > 0.5 {
-            how.push(format!("footprint centred ({:.0} units)", apart));
+            how.push(format!("footprint centred ({apart:.0} units)"));
         }
     }
     if sinks {
-        let (oh, nh) = (ob[5] - ob[2], rb[5] - rb[2]);
-        let usable = ground.filter(|g| {
-            g.samples > 0
-                && (ob[2]..=ob[2] + 0.5 * oh).contains(&g.median)
-                && (-0.15 * nh..=0.02 * nh).contains(&rb[2])
-        });
-        match usable {
-            Some(g) => {
-                d[2] = g.median;
+        let oh = ob[5] - ob[2];
+        let theirs =
+            ground.filter(|g| g.samples > 0 && (ob[2]..=ob[2] + 0.5 * oh).contains(&g.median));
+        match theirs.zip(own_ground(rb, candidate_ground)) {
+            Some((g, (mine, from))) => {
+                d[2] = g.median - mine;
                 how.push(format!(
-                    "origin put at the ground under the original ({:.1}, {} placements, middle half {:.1} to {:.1})",
+                    "ground lined up: the original's at {:.1} ({} placements, middle half {:.1} to {:.1}), \
+                     the replacement's at {mine:.1} (from {from})",
                     g.median, g.samples, g.p25, g.p75
                 ));
             }
             None => {
-                d[2] = ob[2] - rb[2];
-                how.push(format!("lowest points lined up ({:+.1})", d[2]));
+                let dz = ob[2] - rb[2];
+                if dz.abs() > MAX_LOWEST_SHIFT.max(MAX_LOWEST_SHIFT_SHARE * oh) {
+                    return None;
+                }
+                d[2] = dz;
+                how.push(format!(
+                    "lowest points lined up ({dz:+.1}; no ground measured)"
+                ));
             }
         }
     }
     if tied {
-        how.push(
-            "front and back can't be told apart from above: check which way it faces in game"
-                .into(),
-        );
+        how.push("front and back can't be told apart: check which way it faces in game".into());
     }
     Some(Alignment {
         d,
@@ -418,7 +456,10 @@ pub struct Options<'a> {
     pub align: bool,
     /// Where the terrain meets each original, by Fallout 34 mesh path
     /// (`nnv ground`).
-    pub ground: Option<&'a BTreeMap<String, nnv_formats::terrain::Ground>>,
+    pub ground: Option<&'a BTreeMap<String, Ground>>,
+    /// The same for the replacements, measured over their own game's
+    /// placements, by candidate mesh path.
+    pub candidate_ground: Option<&'a BTreeMap<String, Ground>>,
 }
 
 /// Apply every row.
@@ -524,15 +565,20 @@ fn apply_one(
             && shape_misfit(o, nb).is_none()
             && let Some(ov) = original.as_ref().and_then(collision::placed_vertices)
             && let Some(nv) = collision::placed_vertices(&n)
-            && let Some(al) = align(&ov, &nv, ground)
-        {
+            && let Some(al) = align(
+                &ov,
+                &nv,
+                ground,
+                opts.candidate_ground.and_then(|g| g.get(&d.candidate)),
+            ) {
             let mut m = n.clone();
             let (sn, cs) = al.yaw.to_radians().sin_cos();
-            collision::wrap_children(&mut m, al.d, [cs, -sn, 0.0, sn, cs, 0.0, 0.0, 0.0, 1.0])
-                .map_err(|e| anyhow::anyhow!("lining up: {}", reason(&e)))?;
-            let mb = collision::placed_vertex_bounds(&m);
-            match mb.and_then(|mb| shape_misfit(o, mb).or_else(|| turn_misfit(o, mb))) {
-                None if mb.is_some() => Some((m, al)),
+            let r = [cs, -sn, 0.0, sn, cs, 0.0, 0.0, 0.0, 1.0];
+            let mb = collision::wrap_children(&mut m, al.d, r)
+                .ok()
+                .and_then(|_| collision::placed_vertex_bounds(&m));
+            match mb.map(|mb| shape_misfit(o, mb).or_else(|| turn_misfit(o, mb))) {
+                Some(None) => Some((m, al)),
                 _ => None,
             }
         } else {
@@ -555,6 +601,16 @@ fn apply_one(
     } else {
         // FO76 ports come out of Mesh Converter without collision. Reuse the
         // original's when it is the same size.
+        // Vertex bounds see through rotated parts (a turned replacement);
+        // bounding spheres are the fallback. Both go through the node
+        // transforms: shapes under a moved node are compared where drawn.
+        let m = nif::Nif::parse(&bytes)?;
+        let sizes = original.as_ref().and_then(|o| {
+            collision::placed_vertex_bounds(o)
+                .zip(collision::placed_vertex_bounds(&m))
+                .or_else(|| collision::placed_bounds(o).zip(collision::placed_bounds(&m)))
+                .and_then(|(o, n)| fit(o, n))
+        });
         let msg = match original.as_ref().map(collision::take) {
             None => "no collision in the replacement".to_string(),
             Some(Ok(None)) => "no collision (the original has none either)".to_string(),
@@ -564,14 +620,7 @@ fn apply_one(
                     reason(&e)
                 )
             }
-            // Bounds through the node transforms: shapes under a moved
-            // node must be compared where they are drawn.
-            Some(Ok(Some(c))) => match original
-                .as_ref()
-                .and_then(collision::placed_bounds)
-                .zip(collision::placed_bounds(&nif::Nif::parse(&bytes)?))
-                .and_then(|(o, n)| fit(o, n))
-            {
+            Some(Ok(Some(c))) => match sizes {
                 Some((_, off)) if off > 0.25 => format!(
                     "no collision in the replacement; the original's is not reused because the \
                      two sit differently around their origin (centres {:.0}% of the size apart)",
@@ -827,26 +876,40 @@ mod tests {
             p25: -720.0,
             p75: -716.0,
         };
-        let a = align(&nv, &fo4, Some(&g)).unwrap();
+        let a = align(&nv, &fo4, Some(&g), None).unwrap();
         assert_eq!((a.d, a.yaw), ([0.0, 0.0, -718.0], 0.0), "{a:?}");
-        assert!(a.how.contains("ground"), "{}", a.how);
-        // No terrain data: the lowest points.
-        let a = align(&nv, &fo4, None).unwrap();
-        assert!((a.d[2] + 952.2).abs() < 1e-3, "{a:?}");
+        assert!(a.how.contains("from its origin"), "{}", a.how);
+        // Measured over FO4's own placements: 40 units of it are meant to
+        // be under the terrain.
+        let own = nnv_formats::terrain::Ground {
+            median: 40.0,
+            ..g.clone()
+        };
+        let a = align(&nv, &fo4, Some(&g), Some(&own)).unwrap();
+        assert_eq!(a.d, [0.0, 0.0, -758.0], "{a:?}");
+        assert!(a.how.contains("its own placements"), "{}", a.how);
+        // No terrain data: lining up the lowest points would move it 952
+        // units, too far to trust.
+        assert_eq!(align(&nv, &fo4, None, None), None);
         // Terrain above the original's middle (placed on a rooftop, say):
-        // not believed.
+        // not believed either.
         let roof = nnv_formats::terrain::Ground {
             median: 200.0,
             ..g.clone()
         };
-        assert!((align(&nv, &fo4, Some(&roof)).unwrap().d[2] + 952.2).abs() < 1e-3);
-        // A replacement not modelled on its origin: lowest points too.
+        assert_eq!(align(&nv, &fo4, Some(&roof), None), None);
+        // A replacement not modelled on its origin, 490 units off (under
+        // a quarter of the height): lowest points.
         let hung = boxy([-280.0, -280.0, -1500.0], [280.0, 280.0, 568.0]);
-        let a = align(&nv, &hung, Some(&g)).unwrap();
+        let a = align(&nv, &hung, Some(&g), None).unwrap();
         assert!((a.d[2] - 490.5).abs() < 1e-3, "{a:?}");
+        assert!(a.how.contains("no ground measured"), "{}", a.how);
         // Already fits: nothing to do. Another size: can't be fixed.
-        assert_eq!(align(&nv, &nv, Some(&g)), None);
-        assert_eq!(align(&nv, &boxy([-30.0; 3], [30.0; 3]), Some(&g)), None);
+        assert_eq!(align(&nv, &nv, Some(&g), None), None);
+        assert_eq!(
+            align(&nv, &boxy([-30.0; 3], [30.0; 3]), Some(&g), None),
+            None
+        );
     }
 
     #[test]
@@ -863,7 +926,7 @@ mod tests {
                 [t[0] + 30.0, t[1], t[2]]
             })
             .collect();
-        let a = align(&orig, &new, None).unwrap();
+        let a = align(&orig, &new, None, None).unwrap();
         assert_eq!(a.yaw, 90.0, "{a:?}");
         assert!(!a.how.contains("front and back"), "{}", a.how);
         let back: Vec<[f32; 3]> = new
@@ -879,11 +942,25 @@ mod tests {
         }
         // Turned +90 instead: -90 fixes it.
         let new: Vec<[f32; 3]> = orig.iter().map(|p| turn(*p, 90.0)).collect();
-        assert_eq!(align(&orig, &new, None).unwrap().yaw, -90.0);
+        assert_eq!(align(&orig, &new, None, None).unwrap().yaw, -90.0);
         // A plain bar can't tell +90 from -90: said so.
         let bar = boxy([-100.0, -20.0, 0.0], [100.0, 20.0, 50.0]);
-        let a = align(&bar, &boxy([-20.0, -100.0, 0.0], [20.0, 100.0, 50.0]), None).unwrap();
+        let a = align(
+            &bar,
+            &boxy([-20.0, -100.0, 0.0], [20.0, 100.0, 50.0]),
+            None,
+            None,
+        )
+        .unwrap();
         assert!(a.how.contains("front and back"), "{}", a.how);
+        // A car: same outline both ways, but the cabin sits towards the
+        // back (-X). Turned +90, the cabin is at -Y; heights tell.
+        let mut car = boxy([-100.0, -20.0, 0.0], [100.0, 20.0, 20.0]);
+        car.extend(boxy([-80.0, -20.0, 20.0], [0.0, 20.0, 50.0]));
+        let new: Vec<[f32; 3]> = car.iter().map(|p| turn(*p, 90.0)).collect();
+        let a = align(&car, &new, None, None).unwrap();
+        assert_eq!(a.yaw, -90.0, "{a:?}");
+        assert!(!a.how.contains("front and back"), "{}", a.how);
     }
 
     /// A replacement modelled 20 units up is written lined up: under a new

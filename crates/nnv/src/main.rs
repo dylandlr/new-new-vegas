@@ -260,6 +260,12 @@ struct ApplyArgs {
     /// instead of with the originals' lowest points.
     #[arg(long)]
     ground: Option<PathBuf>,
+    /// `nnv ground` output over the replacements' own games (e.g. Fallout
+    /// 4's masters), keyed by their mesh paths: where each replacement
+    /// meets the ground, for ones meant to be partly buried. Several files
+    /// are merged.
+    #[arg(long, num_args = 1..)]
+    candidate_ground: Vec<PathBuf>,
     /// Report file.
     #[arg(long, default_value = "apply-report.csv")]
     report: PathBuf,
@@ -1567,19 +1573,25 @@ fn apply_cmd(a: ApplyArgs) -> Result<()> {
         fo76_meshes: fo76.as_ref(),
         fanmade: fan.iter().map(|s| (s.label.clone(), s)).collect(),
     };
-    let ground: Option<std::collections::BTreeMap<String, nnv_formats::terrain::Ground>> = a
-        .ground
-        .as_deref()
-        .map(|p| -> Result<_> {
-            let f = std::fs::File::open(p).with_context(|| p.display().to_string())?;
-            Ok(serde_json::from_reader(std::io::BufReader::new(f))?)
-        })
-        .transpose()?;
+    type GroundMap = std::collections::BTreeMap<String, nnv_formats::terrain::Ground>;
+    let read_ground = |p: &Path| -> Result<GroundMap> {
+        let f = std::fs::File::open(p).with_context(|| p.display().to_string())?;
+        serde_json::from_reader(std::io::BufReader::new(f))
+            .with_context(|| format!("reading {}", p.display()))
+    };
+    let ground = a.ground.as_deref().map(read_ground).transpose()?;
+    let mut candidate_ground: Option<GroundMap> = None;
+    for p in &a.candidate_ground {
+        candidate_ground
+            .get_or_insert_with(Default::default)
+            .extend(read_ground(p)?);
+    }
     let opts = apply::Options {
         include_skinned: a.include_skinned,
         fit_check: !a.no_fit_check,
         align: !a.no_align,
         ground: ground.as_ref(),
+        candidate_ground: candidate_ground.as_ref(),
     };
     let done = apply::run(&rows, &sources, &a.out, &opts);
     let mut w = csv::Writer::from_path(&a.report)?;

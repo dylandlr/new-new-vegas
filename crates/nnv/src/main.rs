@@ -232,6 +232,11 @@ struct ApplyArgs {
     /// Also replace skinned meshes (armour, bodies, creatures).
     #[arg(long)]
     include_skinned: bool,
+    /// Write replacements even where they would float, sink or be turned 90
+    /// degrees against the original (by default the original is kept and
+    /// the report says why).
+    #[arg(long)]
+    no_fit_check: bool,
     /// Report file.
     #[arg(long, default_value = "apply-report.csv")]
     report: PathBuf,
@@ -1471,7 +1476,7 @@ fn apply_cmd(a: ApplyArgs) -> Result<()> {
         fo76_meshes: fo76.as_ref(),
         fanmade: fan.iter().map(|s| (s.label.clone(), s)).collect(),
     };
-    let done = apply::run(&rows, &sources, &a.out, a.include_skinned);
+    let done = apply::run(&rows, &sources, &a.out, a.include_skinned, !a.no_fit_check);
     let mut w = csv::Writer::from_path(&a.report)?;
     w.write_record([
         "path",

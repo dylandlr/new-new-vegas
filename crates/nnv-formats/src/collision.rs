@@ -137,7 +137,8 @@ pub fn placed_bounds(nif: &Nif) -> Option<[f32; 6]> {
 /// Vertex bounds `[min x, min y, min z, max x, max y, max z]` of a FO4
 /// mesh in root space (the root's own transform included): every readable
 /// shape's vertices, moved and scaled by the nodes above it and its own
-/// transform. `None` when anything on the way is rotated (see
+/// transform. Editor markers (shapes named `EditorMarker...`, not drawn in
+/// game) are left out. `None` when anything on the way is rotated (see
 /// [`placed_bounds`]) or no shape has vertices.
 pub fn placed_vertex_bounds(nif: &Nif) -> Option<[f32; 6]> {
     let shapes: std::collections::HashMap<usize, crate::geometry::TriShape> =
@@ -169,6 +170,13 @@ pub fn placed_vertex_bounds(nif: &Nif) -> Option<[f32; 6]> {
                 }
             }
         } else if let Some(sh) = shapes.get(&i) {
+            let name = read_net_name(&nif.blocks[i], nif.bs_version(), nif.block_type(i))
+                .ok()
+                .and_then(|(n, _)| nif.string(n))
+                .unwrap_or("");
+            if name.to_ascii_lowercase().starts_with("editormarker") {
+                continue;
+            }
             for v in &sh.vertices {
                 for k in 0..3 {
                     let w = wt[k] + ws * v.position[k];

@@ -139,8 +139,63 @@ fn offset(a: [f32; 6], b: [f32; 6]) -> Option<f32> {
     Some(d / size)
 }
 
-/// Apply every row. `include_skinned` allows skinned meshes through.
-pub fn run(rows: &[Decision], src: &Sources, out: &Path, include_skinned: bool) -> Vec<Applied> {
+/// How far (game units, or this share of the original's height when
+/// larger) a replacement's lowest point may sit from the original's before
+/// `apply` keeps the original: the game places both by their origin, so
+/// the difference is how far it would float or sink.
+pub const MAX_BOTTOM_OFFSET: f32 = 10.0;
+/// Share of the original's height allowed instead, for tall meshes.
+pub const MAX_BOTTOM_OFFSET_SHARE: f32 = 0.1;
+/// Footprint aspect (long side / short side) above which a swap of the
+/// long axis between X and Y means the replacement is turned 90 degrees.
+pub const YAW_ASPECT: f32 = 1.4;
+
+/// Why a replacement would sit wrong where the original is placed:
+/// floating, sinking or turned. `None` when it fits or can't be told.
+/// Bounds are vertex bounds as placed (`[min xyz, max xyz]`).
+pub fn misfit(orig: [f32; 6], new: [f32; 6]) -> Option<String> {
+    let dz = new[2] - orig[2];
+    let height = orig[5] - orig[2];
+    if dz.abs() > MAX_BOTTOM_OFFSET.max(MAX_BOTTOM_OFFSET_SHARE * height) {
+        return Some(format!(
+            "replacement's lowest point sits {:.0} units {} than the original's: it would {} \
+             (line it up with `nnv nif shift --dz {:.1}` and apply it by hand)",
+            dz.abs(),
+            if dz > 0.0 { "higher" } else { "lower" },
+            if dz > 0.0 { "float" } else { "sink" },
+            -dz
+        ));
+    }
+    let long_x = |b: [f32; 6]| {
+        let (x, y) = (b[3] - b[0], b[4] - b[1]);
+        if x.min(y) <= 0.0 || x.max(y) / x.min(y) < YAW_ASPECT {
+            None
+        } else {
+            Some(x > y)
+        }
+    };
+    if let (Some(a), Some(b)) = (long_x(orig), long_x(new))
+        && a != b
+    {
+        return Some(format!(
+            "replacement is turned 90 degrees: its long side runs along {} where the original's runs along {}",
+            if b { "X" } else { "Y" },
+            if a { "X" } else { "Y" }
+        ));
+    }
+    None
+}
+
+/// Apply every row. `include_skinned` allows skinned meshes through;
+/// `fit_check` keeps the original where the replacement would float, sink
+/// or be turned (see [`misfit`]).
+pub fn run(
+    rows: &[Decision],
+    src: &Sources,
+    out: &Path,
+    include_skinned: bool,
+    fit_check: bool,
+) -> Vec<Applied> {
     let mut claimed: BTreeSet<String> = BTreeSet::new();
     rows.iter()
         .map(|d| {
@@ -156,7 +211,15 @@ pub fn run(rows: &[Decision], src: &Sources, out: &Path, include_skinned: bool) 
                     .push(format!("decision `{}` has nothing to apply", d.decision));
                 return a;
             }
-            match apply_one(d, src, out, include_skinned, &mut claimed, &mut a) {
+            match apply_one(
+                d,
+                src,
+                out,
+                include_skinned,
+                fit_check,
+                &mut claimed,
+                &mut a,
+            ) {
                 Ok(()) => {
                     a.status = if a.written.is_empty() {
                         "skipped".into()
@@ -179,6 +242,7 @@ fn apply_one(
     src: &Sources,
     out: &Path,
     include_skinned: bool,
+    fit_check: bool,
     claimed: &mut BTreeSet<String>,
     a: &mut Applied,
 ) -> Result<()> {
@@ -230,6 +294,14 @@ fn apply_one(
                 "size {new:.0} vs original {old:.0} (x{r:.2}): check placement and scale in game"
             ));
         }
+    }
+    if fit_check
+        && let Some(o) = original.as_ref().and_then(collision::placed_vertex_bounds)
+        && let Some(nb) = collision::placed_vertex_bounds(&n)
+        && let Some(why) = misfit(o, nb)
+    {
+        a.warnings.push(format!("kept the original: {why}"));
+        return Ok(());
     }
     let mut bytes = bytes;
     if s.has_collision {
@@ -388,7 +460,7 @@ mod tests {
             fo76_meshes: None,
             fanmade: [("fanmade:98945".to_string(), &fan_src)].into(),
         };
-        let done = run(&rows, &src, &out, false);
+        let done = run(&rows, &src, &out, false, true);
         assert_eq!(done[0].status, "written", "{:?}", done[0]);
         let mut w = done[0].written.clone();
         w.sort();
@@ -424,7 +496,7 @@ mod tests {
             fanmade: [("fanmade:98945".to_string(), &fan_src)].into(),
             ..src
         };
-        let done = run(&rows[..1], &src, &dir.join("mod2"), false);
+        let done = run(&rows[..1], &src, &dir.join("mod2"), false, true);
         assert!(
             done[0]
                 .warnings
@@ -433,6 +505,32 @@ mod tests {
             "{:?}",
             done[0].warnings
         );
+    }
+
+    #[test]
+    fn misfits_are_floating_sinking_or_turned() {
+        let orig = [-50.0, -20.0, 0.0, 50.0, 20.0, 100.0];
+        // Same box, 5 units up: fine.
+        assert_eq!(misfit(orig, [-50.0, -20.0, 5.0, 50.0, 20.0, 105.0]), None);
+        let up = misfit(orig, [-50.0, -20.0, 40.0, 50.0, 20.0, 140.0]).unwrap();
+        assert!(
+            up.contains("40 units higher") && up.contains("--dz -40.0"),
+            "{up}"
+        );
+        let down = misfit(orig, [-50.0, -20.0, -30.0, 50.0, 20.0, 70.0]).unwrap();
+        assert!(down.contains("sink"), "{down}");
+        // A tall tower may be off by 10% of its height.
+        let tower = [-10.0, -10.0, 0.0, 10.0, 10.0, 1000.0];
+        assert_eq!(
+            misfit(tower, [-10.0, -10.0, 60.0, 10.0, 10.0, 1060.0]),
+            None
+        );
+        // Long side along Y instead of X.
+        let turned = misfit(orig, [-20.0, -50.0, 0.0, 20.0, 50.0, 100.0]).unwrap();
+        assert!(turned.contains("turned 90"), "{turned}");
+        // Square footprints can't be told apart.
+        let sq = [-10.0, -10.0, 0.0, 10.0, 10.0, 10.0];
+        assert_eq!(misfit(sq, [-11.0, -10.0, 0.0, 11.0, 10.0, 10.0]), None);
     }
 
     #[test]
@@ -452,7 +550,7 @@ mod tests {
             fo76_meshes: None,
             fanmade: BTreeMap::new(),
         };
-        let done = run(&rows, &src, &dir.join("out"), false);
+        let done = run(&rows, &src, &dir.join("out"), false, true);
         assert_eq!(done[0].status, "failed");
         assert!(
             done[0].warnings[0].contains("not FO4 format"),
@@ -492,7 +590,7 @@ mod tests {
             fanmade: BTreeMap::new(),
         };
         let out = dir.join("out");
-        let done = run(&rows, &src, &out, false);
+        let done = run(&rows, &src, &out, false, true);
         assert_eq!(done[0].status, "written", "{:?}", done[0]);
         assert!(
             done[0]
@@ -516,7 +614,7 @@ mod tests {
             ..src
         };
         let out = dir.join("out2");
-        let done = run(&rows, &src, &out, false);
+        let done = run(&rows, &src, &out, false, true);
         assert!(
             done[0]
                 .warnings
@@ -539,7 +637,7 @@ mod tests {
             fo76_meshes: Some(&fo76),
             ..src
         };
-        let done = run(&rows, &src, &dir.join("out3"), false);
+        let done = run(&rows, &src, &dir.join("out3"), false, true);
         assert!(
             done[0]
                 .warnings

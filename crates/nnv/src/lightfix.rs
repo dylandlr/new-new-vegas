@@ -47,6 +47,11 @@ pub struct Fix {
     /// Turn environment mapping on with this cubemap (path under `textures\`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub envmap: Option<String>,
+    /// Environment-map mask scale to use with `envmap`: the median of the
+    /// class's FO4 materials that have one (a fabric's is far below a
+    /// metal's). `None`: keep the material's, or 1 if it has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub envmap_mask_scale: Option<f32>,
     /// Turn shadow receiving on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub receive_shadows: Option<bool>,
@@ -165,6 +170,9 @@ pub fn assess(
             cp.envmap_fraction * 100.0
         ));
         a.fix.envmap = Some(cube.clone());
+        if cp.envmap_mask_scale.n > 0 {
+            a.fix.envmap_mask_scale = Some(cp.envmap_mask_scale.p50);
+        }
     }
     a
 }
@@ -235,7 +243,9 @@ pub fn apply(m: &mut Bgsm, fix: &Fix) {
     }
     if let Some(cube) = &fix.envmap {
         m.base.environment_mapping = true;
-        if m.base.environment_mapping_mask_scale <= 0.0 {
+        if let Some(v) = fix.envmap_mask_scale {
+            m.base.environment_mapping_mask_scale = v;
+        } else if m.base.environment_mapping_mask_scale <= 0.0 {
             m.base.environment_mapping_mask_scale = 1.0;
         }
         m.envmap_texture =
@@ -338,6 +348,13 @@ mod tests {
                 smoothness: Stat::default(),
                 envmap_fraction: 0.8,
                 envmaps: vec![("textures/shared/cubemaps/testcube.dds".into(), 40)],
+                envmap_mask_scale: Stat {
+                    n: 40,
+                    mean: 0.4,
+                    p10: 0.2,
+                    p50: 0.4,
+                    p90: 0.8,
+                },
                 receive_shadows_fraction: Some(0.9),
             },
         );
@@ -390,6 +407,8 @@ mod tests {
         apply(&mut fixed, &a.fix);
         assert!(fixed.base.environment_mapping);
         assert_eq!(fixed.envmap_texture, "shared\\cubemaps\\testcube.dds");
+        // The class's own mask scale, not full strength.
+        assert_eq!(fixed.base.environment_mapping_mask_scale, 0.4);
         let mut d2 = d.clone();
         scale_diffuse(&mut d2, ds);
         assert!((profile::linear_luma(&d2) - 0.20).abs() < 0.01);

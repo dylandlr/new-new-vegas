@@ -422,15 +422,18 @@ impl Index {
     }
 }
 
-/// Whether the game never shows a mesh: no record points at it, or only
+/// Whether the game never shows a mesh: no record field names it, or only
 /// records that are seen only where placed (statics, static collections,
-/// movable statics) and none is placed. Items, furniture and the like can
+/// movable statics) name it, as their own model, and none is placed. A mesh
+/// named by any other field (a destruction stage, an armour addon, a race's
+/// body) counts as used. Items, furniture and the like can
 /// appear through leveled lists and containers, so they count as used.
 pub fn unused(u: Option<&esp::ModelUse>) -> bool {
     match u {
         None => true,
         Some(u) => {
-            u.placements == 0
+            !u.named_elsewhere
+                && u.placements == 0
                 && !u.record_types.is_empty()
                 && u.record_types
                     .iter()
@@ -790,6 +793,8 @@ mod tests {
                 "meshes/setdressing/toilet02.nif",
                 "meshes/vehicles/car02hulk.nif",
                 "meshes/clutter/toiletroll.nif",
+                "meshes/armor/vault/vaultsuit_m.nif",
+                "meshes/setdressing/toilet02_dest.nif",
             ],
         );
         let stat = |id: u32, model: &str| {
@@ -803,6 +808,13 @@ mod tests {
             Record::new(b"MISC", 0x803)
                 .field(b"EDID", zstring("ToiletRoll").unwrap())
                 .field(b"MODL", zstring("Clutter\\ToiletRoll.nif").unwrap()),
+        );
+        // Meshes named only by other fields: an armour addon's body and a
+        // destruction stage of the placed toilet.
+        let arma = Node::Record(
+            Record::new(b"ARMA", 0x804)
+                .field(b"EDID", zstring("AAVaultSuit").unwrap())
+                .field(b"MOD2", zstring("Armor\\Vault\\VaultSuit_M.nif").unwrap()),
         );
         let refr = Node::Record(
             Record::new(b"REFR", 0x900)
@@ -818,7 +830,12 @@ mod tests {
                     label: *b"STAT",
                     kind: 0,
                     children: vec![
-                        stat(0x801, "SetDressing\\Toilet02.nif"),
+                        Node::Record(
+                            Record::new(b"STAT", 0x801)
+                                .field(b"EDID", zstring("S801").unwrap())
+                                .field(b"MODL", zstring("SetDressing\\Toilet02.nif").unwrap())
+                                .field(b"DMDL", zstring("SetDressing\\Toilet02_Dest.nif").unwrap()),
+                        ),
                         stat(0x802, "Vehicles\\Car02Hulk.nif"),
                     ],
                 },
@@ -826,6 +843,11 @@ mod tests {
                     label: *b"MISC",
                     kind: 0,
                     children: vec![misc],
+                },
+                Node::Group {
+                    label: *b"ARMA",
+                    kind: 0,
+                    children: vec![arma],
                 },
                 Node::Group {
                     label: *b"CELL",
@@ -840,16 +862,19 @@ mod tests {
         let mut kept: Vec<&str> = i.docs.iter().map(|d| d.path.as_str()).collect();
         kept.sort();
         // toilet01: no record. car02hulk: a static never placed. The
-        // placed toilet and the (unplaced) item stay.
+        // placed toilet, its destruction stage, the armour addon's body and
+        // the (unplaced) item stay.
         assert_eq!(
             kept,
             [
+                "meshes/armor/vault/vaultsuit_m.nif",
                 "meshes/clutter/toiletroll.nif",
-                "meshes/setdressing/toilet02.nif"
+                "meshes/setdressing/toilet02.nif",
+                "meshes/setdressing/toilet02_dest.nif",
             ]
         );
         // Without plugins nothing can be told: all stay.
-        assert_eq!(Index::build(&fo4, &[], &default_aliases()).len(), 4);
+        assert_eq!(Index::build(&fo4, &[], &default_aliases()).len(), 6);
     }
 
     #[test]

@@ -81,6 +81,9 @@ pub struct Plugin {
     /// Cells that could not be read (bad compressed data, field sizes or
     /// precombined reference list); they count as cells without precombines.
     pub bad_xcri: u32,
+    /// Models named by a record field other than the record's own model:
+    /// destruction stages, armour addon and race body models, and so on.
+    pub other_models: HashSet<String>,
 }
 
 impl Plugin {
@@ -92,6 +95,20 @@ impl Plugin {
     /// True for a light (ESL-flagged) plugin.
     pub fn is_light(&self) -> bool {
         self.flags & FLAG_LIGHT != 0
+    }
+
+    /// Remember the models a record names besides its own `model`.
+    fn note_other_models(&mut self, named: Vec<String>, model: &str) {
+        let own = if model.is_empty() {
+            String::new()
+        } else {
+            paths::under_root(model, "meshes")
+        };
+        for n in named {
+            if n != own {
+                self.other_models.insert(n);
+            }
+        }
     }
 
     fn resolve(&self, raw: u32) -> FormKey {
@@ -120,6 +137,7 @@ impl Plugin {
             precombined: HashMap::new(),
             combined_cells: 0,
             bad_xcri: 0,
+            other_models: HashSet::new(),
         };
         // References of the most recent CELL that are inside its precombined
         // meshes; a cell's references follow it in its children group.
@@ -241,7 +259,9 @@ impl Plugin {
                     let mut current: Option<FormKey> = None;
                     let mut edid = String::new();
                     let mut model = String::new();
+                    let mut named = Vec::new();
                     for (fty, fdata) in fields(data)? {
+                        named.extend(nif_path(fdata));
                         match &fty {
                             b"EDID" => edid = lossy_trim(fdata),
                             b"MODL" => model = lossy_trim(fdata),
@@ -259,6 +279,7 @@ impl Plugin {
                         }
                     }
                     let key = p.resolve(form);
+                    p.note_other_models(named, &model);
                     if !model.is_empty() {
                         p.objects.push(BaseObject {
                             key: key.clone(),
@@ -272,7 +293,9 @@ impl Plugin {
                 _ => {
                     let mut edid = String::new();
                     let mut model = String::new();
+                    let mut named = Vec::new();
                     for (fty, fdata) in fields(data)? {
+                        named.extend(nif_path(fdata));
                         match &fty {
                             b"EDID" => edid = lossy_trim(fdata),
                             b"MODL" if model.is_empty() => model = lossy_trim(fdata),
@@ -282,6 +305,7 @@ impl Plugin {
                             _ => {}
                         }
                     }
+                    p.note_other_models(named, &model);
                     if !model.is_empty() {
                         p.objects.push(BaseObject {
                             key: p.resolve(form),
@@ -356,6 +380,20 @@ pub fn fields(data: &[u8]) -> Result<Vec<([u8; 4], &[u8])>> {
     Ok(out)
 }
 
+/// The canonical mesh path held by a field, if the field is a plain string
+/// naming a `.nif` file.
+fn nif_path(data: &[u8]) -> Option<String> {
+    let text = data.strip_suffix(&[0]).unwrap_or(data);
+    if text.len() < 5 || text.len() > 260 || text.iter().any(|b| !(0x20..=0x7e).contains(b)) {
+        return None;
+    }
+    let text = std::str::from_utf8(text).ok()?;
+    if !text.to_ascii_lowercase().ends_with(".nif") {
+        return None;
+    }
+    Some(paths::under_root(text, "meshes"))
+}
+
 /// Placement counts per model path over a load order. Later plugins override
 /// earlier definitions of the same base object; placements from every plugin
 /// add up. References inside static collections count once per collection placement.
@@ -422,6 +460,11 @@ pub fn model_placements(load_order: &[Plugin]) -> BTreeMap<String, ModelUse> {
         u.editor_ids.sort();
         u.record_types.sort();
     }
+    for p in load_order {
+        for m in &p.other_models {
+            out.entry(m.clone()).or_default().named_elsewhere = true;
+        }
+    }
     out
 }
 
@@ -436,6 +479,9 @@ pub struct ModelUse {
     pub editor_ids: Vec<String>,
     /// Record types using this model.
     pub record_types: Vec<String>,
+    /// Named by a field other than a record's own model: a destruction
+    /// stage, an armour addon, a race's body parts and the like.
+    pub named_elsewhere: bool,
 }
 
 #[cfg(test)]

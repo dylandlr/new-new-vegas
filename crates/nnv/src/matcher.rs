@@ -287,7 +287,11 @@ fn expand_compounds(tokens: &mut BTreeMap<String, f32>, vocab: &HashSet<String>)
 }
 
 impl Index {
-    /// Index the meshes of a source. Editor IDs from `plugins` are added as tokens.
+    /// Index the meshes of a source. Editor IDs from `plugins` are added as
+    /// tokens. With plugins, meshes the game never uses are left out (see
+    /// [`unused`]): leftovers like Fallout 4's toilet01.nif (an old texture
+    /// placeholder that draws magenta) or car02hulk.nif (the burnt
+    /// destructible hulk, black inside) are not real assets.
     pub fn build(
         source: &DataSource,
         plugins: &[esp::Plugin],
@@ -295,8 +299,13 @@ impl Index {
     ) -> Index {
         let uses = esp::model_placements(plugins);
         let mut docs = Vec::new();
+        let mut skipped = 0usize;
         for f in source.files.values() {
             if classify::kind(&f.path) != Kind::Mesh {
+                continue;
+            }
+            if !plugins.is_empty() && unused(uses.get(&f.path)) {
+                skipped += 1;
                 continue;
             }
             let editor_ids = uses
@@ -339,6 +348,12 @@ impl Index {
                     .max(1e-6)
             })
             .collect();
+        if skipped > 0 {
+            eprintln!(
+                "{}: {skipped} meshes left out: no record uses them, or only statics never placed",
+                source.label
+            );
+        }
         Index {
             label: source.label.clone(),
             docs,
@@ -404,6 +419,23 @@ impl Index {
         });
         v.truncate(k);
         v
+    }
+}
+
+/// Whether the game never shows a mesh: no record points at it, or only
+/// records that are seen only where placed (statics, static collections,
+/// movable statics) and none is placed. Items, furniture and the like can
+/// appear through leveled lists and containers, so they count as used.
+pub fn unused(u: Option<&esp::ModelUse>) -> bool {
+    match u {
+        None => true,
+        Some(u) => {
+            u.placements == 0
+                && !u.record_types.is_empty()
+                && u.record_types
+                    .iter()
+                    .all(|t| matches!(t.as_str(), "STAT" | "SCOL" | "MSTT"))
+        }
     }
 }
 
@@ -746,6 +778,78 @@ mod tests {
             std::fs::write(p, b"not parsed").unwrap();
         }
         (DataSource::open(label, Path::new(&dir), true).unwrap(), dir)
+    }
+
+    #[test]
+    fn meshes_the_game_never_uses_are_not_candidates() {
+        use nnv_formats::plugin_write::{Node, Record, plugin, zstring};
+        let (fo4, _d) = src_with(
+            "fo4",
+            &[
+                "meshes/setdressing/toilet01.nif",
+                "meshes/setdressing/toilet02.nif",
+                "meshes/vehicles/car02hulk.nif",
+                "meshes/clutter/toiletroll.nif",
+            ],
+        );
+        let stat = |id: u32, model: &str| {
+            Node::Record(
+                Record::new(b"STAT", id)
+                    .field(b"EDID", zstring(&format!("S{id:X}")).unwrap())
+                    .field(b"MODL", zstring(model).unwrap()),
+            )
+        };
+        let misc = Node::Record(
+            Record::new(b"MISC", 0x803)
+                .field(b"EDID", zstring("ToiletRoll").unwrap())
+                .field(b"MODL", zstring("Clutter\\ToiletRoll.nif").unwrap()),
+        );
+        let refr = Node::Record(
+            Record::new(b"REFR", 0x900)
+                .field(b"NAME", 0x801u32.to_le_bytes().to_vec())
+                .field(b"DATA", vec![0u8; 24]),
+        );
+        let bytes = plugin(
+            "T",
+            &[],
+            0x1000,
+            &[
+                Node::Group {
+                    label: *b"STAT",
+                    kind: 0,
+                    children: vec![
+                        stat(0x801, "SetDressing\\Toilet02.nif"),
+                        stat(0x802, "Vehicles\\Car02Hulk.nif"),
+                    ],
+                },
+                Node::Group {
+                    label: *b"MISC",
+                    kind: 0,
+                    children: vec![misc],
+                },
+                Node::Group {
+                    label: *b"CELL",
+                    kind: 0,
+                    children: vec![refr],
+                },
+            ],
+        )
+        .unwrap();
+        let plugins = vec![esp::Plugin::parse("Fallout4.esm", &bytes).unwrap()];
+        let i = Index::build(&fo4, &plugins, &default_aliases());
+        let mut kept: Vec<&str> = i.docs.iter().map(|d| d.path.as_str()).collect();
+        kept.sort();
+        // toilet01: no record. car02hulk: a static never placed. The
+        // placed toilet and the (unplaced) item stay.
+        assert_eq!(
+            kept,
+            [
+                "meshes/clutter/toiletroll.nif",
+                "meshes/setdressing/toilet02.nif"
+            ]
+        );
+        // Without plugins nothing can be told: all stay.
+        assert_eq!(Index::build(&fo4, &[], &default_aliases()).len(), 4);
     }
 
     #[test]
